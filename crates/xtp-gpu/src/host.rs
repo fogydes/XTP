@@ -3711,6 +3711,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        shadow.note_gpu_written();
         let mut deferred = self.deferred();
         let writes = &mut deferred.buffer_writes;
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
@@ -3737,6 +3738,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        shadow.note_gpu_written();
         let mut deferred = self.deferred();
         deferred
             .buffer_writes
@@ -3755,6 +3757,7 @@ impl HostList {
         address: usize,
         bytes: usize,
     ) {
+        shadow.note_gpu_written();
         let mut deferred = self.deferred();
         deferred
             .buffer_writes
