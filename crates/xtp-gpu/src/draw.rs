@@ -513,7 +513,7 @@ impl Own {
         len: u64,
         pad: u64,
     ) -> Option<(ID3D12Resource, u64)> {
-        use crate::host::{transition, uav_barrier};
+        use crate::host::{transition, uav_barrier_for};
         debug_assert!(pad < 256);
         let zeros = if pad > 0 {
             Some(self.zeros(list)?)
@@ -553,16 +553,20 @@ impl Own {
         );
         // SAFETY: an open list; live buffers the list keeps (the host copy
         // through its refresh), ranges inside both. The host copy is taken
-        // as common, as every other use takes it (see `shadow`), after an
-        // unordered access barrier so that shader writes before are done:
-        // recorded only when such writes are not flushed yet, as the
-        // title's own barrier calls are (#131); with none pending, the
-        // barrier would order nothing.
+        // as common, as every other use takes it (see `shadow`); while
+        // shader writes may be pending, a barrier scoped to the copy orders
+        // them for this copy alone (a global one would serialize every
+        // other resource too), and a list with none pending takes none.
+        // The flag stays set: writes to other resources keep waiting for
+        // the next global flush, as the title's own barrier calls do (#131).
         unsafe {
             let mut before = Vec::with_capacity(3);
-            if list.take_uav_dirty() {
+            if list.uav_dirty() {
                 CBV_COPY_FLUSHES.fetch_add(1, Ordering::Relaxed);
-                before.push(uav_barrier());
+                before.push(uav_barrier_for(from));
+                list.barrier_recorded(true);
+            } else {
+                list.barrier_recorded(false);
             }
             if let Some(b) = list.buffer_to(from, source) {
                 before.push(b);
