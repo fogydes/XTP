@@ -554,10 +554,16 @@ impl Own {
         // SAFETY: an open list; live buffers the list keeps (the host copy
         // through its refresh), ranges inside both. The host copy is taken
         // as common, as every other use takes it (see `shadow`), after an
-        // unordered access barrier so that shader writes before are done.
+        // unordered access barrier so that shader writes before are done:
+        // recorded only when such writes are not flushed yet, as the
+        // title's own barrier calls are (#131); with none pending, the
+        // barrier would order nothing.
         unsafe {
             let mut before = Vec::with_capacity(3);
-            before.push(uav_barrier());
+            if list.take_uav_dirty() {
+                CBV_COPY_FLUSHES.fetch_add(1, Ordering::Relaxed);
+                before.push(uav_barrier());
+            }
             if let Some(b) = list.buffer_to(from, source) {
                 before.push(b);
             }
@@ -868,9 +874,12 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 /// GPU constant-buffer copies recorded and binds served by the copy cache.
 static CBV_COPIES: AtomicU64 = AtomicU64::new(0);
 static CBV_COPY_HITS: AtomicU64 = AtomicU64::new(0);
+/// Of those copies, the ones that still recorded a global unordered access
+/// flush (shader writes were pending).
+static CBV_COPY_FLUSHES: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn take_cbv_copies() -> [u64; 2] {
-    [&CBV_COPIES, &CBV_COPY_HITS].map(|c| c.swap(0, Ordering::Relaxed))
+pub(crate) fn take_cbv_copies() -> [u64; 3] {
+    [&CBV_COPIES, &CBV_COPY_HITS, &CBV_COPY_FLUSHES].map(|c| c.swap(0, Ordering::Relaxed))
 }
 
 /// Draws run on the host so far.
@@ -7002,6 +7011,68 @@ void main(uint3 id : SV_DispatchThreadID) {{
         let got = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), WORDS) };
         assert_eq!(&got[..64], (0..64).map(pattern).collect::<Vec<_>>());
         assert_eq!(&got[64..], [0; WORDS - 64]);
+    }
+
+    /// A root CBV copy records its global flush only when shader writes are
+    /// not flushed yet (`Own::gpu_copy`, #131): a new list starts
+    /// unflushed, a consumed flag does not flush twice, a marked one does.
+    /// The copies only read, in both cases.
+    #[test]
+    fn a_cbv_copy_flushes_only_unflushed_shader_writes() {
+        use crate::host::submissions::watched;
+        let _serial = crate::host::submissions::serial();
+        let test = "draw::tests::a_cbv_copy_flushes_only_unflushed_shader_writes";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let reader = Reader::new(host, ReaderView::RootCbv);
+        let second = host.new_list().unwrap();
+        let (out, data) = host.shared_buffer(WORDS as u64 * 4).unwrap();
+        let mut state = state(std::ptr::null());
+        heaps(&mut state, &second);
+        // A root view misaligned within a watched block, whose shaders
+        // wrote the whole row in this list: every binding goes through a
+        // copy on the GPU (`a_cbv_fill_reads...` takes the same path).
+        let base = watched(4 << 20) as u64;
+        let shadow = crate::shadow::find(base, CBV_SPAN + 16).unwrap();
+        let address = base + 16;
+        // SAFETY: the watched block's own memory, written before the list runs.
+        unsafe {
+            for i in 0..68u64 {
+                (base as *mut u32)
+                    .add(i as usize)
+                    .write_volatile(pattern(i as usize));
+            }
+        }
+        shadow.refresh(&second, base, CBV_SPAN + 16);
+        shadow.gpu_writes(&second, base, CBV_SPAN + 16);
+        let _ = take_cbv_copies();
+        let first = state.root_cbv(&second, address).unwrap();
+        // A new list: the flag starts set, the first copy flushes.
+        assert!(!second.take_uav_dirty(), "the first copy consumed the flag");
+        let shifted = state.root_cbv(&second, address + 16).unwrap();
+        assert_ne!(shifted, first, "another source offset, another copy");
+        // Nothing pending since that flush: the second one does not flush.
+        second.mark_uav_dirty();
+        let third = state.root_cbv(&second, address + 32).unwrap();
+        assert_ne!(third, first);
+        let [copies, _hits, flushes] = take_cbv_copies();
+        assert_eq!(
+            (copies, flushes),
+            (3, 2),
+            "only the copies behind unflushed writes flush"
+        );
+        // SAFETY: the mapped output lives through the dispatch.
+        reader.dispatch(&second, Bind::Cbv(first), unsafe {
+            out.GetGPUVirtualAddress()
+        });
+        second.close();
+        host.execute(&[&second]);
+        host.drain();
+        // SAFETY: the GPU finished writing the mapped result.
+        let got = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), WORDS) };
+        assert_eq!(got, bounded(4, 64));
     }
 
     #[test]
