@@ -14,6 +14,14 @@
 //! failure (gpu.md, risk 2): each submission is waited for and finished
 //! before `execute` returns, and there is no completion thread.
 //!
+//! `XTP_SPLIT_SUBMIT=<n>` cuts a submission of more than `n` lists between
+//! its lists into parts of at most `n`, each queued and signalled in order
+//! on the same queue (off by default, and a whole submission per part
+//! without it): the GPU runs the same lists in the same order, and what the
+//! parts add is fence values of their own — a part's copy-back starts once
+//! the GPU has run it, while the parts after it still run, and a later
+//! submission's steps wait for the part writing the memory they touch.
+//!
 //! A present finishes every submission before it returns, unless one frame
 //! is let run on while the title prepares the next (`XTP_FRAMES_IN_FLIGHT`,
 //! [`frames`]).
@@ -266,6 +274,16 @@ impl Title {
     }
 }
 
+/// How [`Host::run_part`] counts a title submission on the frame-rate line:
+/// its parts (a list named again, and `XTP_SPLIT_SUBMIT`'s) add what they
+/// took to one shared [`Parts`], counted once when the last of them
+/// finishes.
+struct Counting {
+    parts: Parts,
+    /// The submission's last part: counts the whole once it has run.
+    last: bool,
+}
+
 /// The title's submissions since the last frame-rate line (one per
 /// `ExecuteCommandLists`, however many parts it ran in; ours, the present
 /// copy, are not counted).
@@ -389,9 +407,64 @@ fn first_repeat<T>(runs: &[&T]) -> usize {
         .unwrap_or(runs.len())
 }
 
+/// `XTP_SPLIT_SUBMIT`: the most lists of one submission one queued part
+/// runs. Unset, `0` or `1`: a whole submission per part, as always. `n` of
+/// 2 or more: a submission of more lists is cut between its lists into
+/// parts of at most `n`, each queued (`ExecuteCommandLists`) and signalled
+/// on the host fence in order on the same queue. The GPU runs the same
+/// lists in the same order; what the parts add is fence values of their
+/// own, so that a part's copy-back starts once the GPU has run it, while
+/// the parts after it still run, and a later submission's steps wait for
+/// the part writing the memory they touch instead of the whole submission.
+/// Every part boundary decays buffers to `COMMON`, which each list's state
+/// tracking already assumes (`HostList::buffer_to` starts a list at
+/// `COMMON`, and the card copies are queued as `ExecuteCommandLists`
+/// batches of their own for the same reason); textures are brought to
+/// their first use's state by each list's prelude, from the state the list
+/// before left, and explicit transitions do not decay.
+fn submit_splits() -> usize {
+    static SETTING: OnceLock<usize> = OnceLock::new();
+    *SETTING.get_or_init(
+        || match std::env::var("XTP_SPLIT_SUBMIT").unwrap_or_default().trim() {
+            "" | "0" | "1" => 0,
+            n => match n.parse::<usize>() {
+                Ok(n @ 2..) => {
+                    tracing::info!(
+                        "XTP_SPLIT_SUBMIT: submissions run in parts of at most {n} lists"
+                    );
+                    n
+                }
+                _ => {
+                    tracing::warn!(
+                        value = n,
+                        "XTP_SPLIT_SUBMIT: 0, 1, or a number of lists of 2 or more"
+                    );
+                    0
+                }
+            },
+        },
+    )
+}
+
+/// Cuts `len` lists into consecutive parts of at most `limit` (`0` or `1`:
+/// one part), as `[from, to)` list indexes. Pure, for testing.
+fn chunk_plan(len: usize, limit: usize) -> Vec<(usize, usize)> {
+    if limit < 2 || len <= limit {
+        return vec![(0, len)];
+    }
+    (0..len)
+        .step_by(limit)
+        .map(|from| (from, (from + limit).min(len)))
+        .collect()
+}
+
 /// Calls, waits before a repeated list, and microseconds spent in those waits.
 #[cfg(feature = "diagnostics")]
 static SPLITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Submissions cut by `XTP_SPLIT_SUBMIT`, and the parts they were cut into.
+#[cfg(feature = "diagnostics")]
+static CHUNKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// What the runtime does when the host GPU fails for good: report it like a
 /// crash and end the run. The console has no such state, and carrying on
@@ -1118,6 +1191,39 @@ mod tests {
         assert_eq!(first_repeat(&[&a, &a_twin]), 2);
     }
 
+    /// `XTP_SPLIT_SUBMIT`'s plan: consecutive parts of at most the
+    /// setting's lists, covering them all; one part for a submission the
+    /// setting covers, or with the setting off (`0`, `1`).
+    #[test]
+    fn a_long_submission_is_planned_in_parts_of_at_most_n_lists() {
+        let one = vec![(0, 4)];
+        assert_eq!(chunk_plan(4, 0), one, "off: one part");
+        assert_eq!(chunk_plan(4, 1), one, "1: one part");
+        assert_eq!(chunk_plan(4, 4), one, "as long as the limit: one part");
+        assert_eq!(chunk_plan(4, 8), one, "shorter than the limit: one part");
+        assert_eq!(chunk_plan(0, 8), [(0, 0)], "nothing: one part");
+        assert_eq!(chunk_plan(5, 2), [(0, 2), (2, 4), (4, 5)]);
+        assert_eq!(chunk_plan(6, 2), [(0, 2), (2, 4), (4, 6)]);
+        assert_eq!(chunk_plan(7, 3), [(0, 3), (3, 6), (6, 7)]);
+        // The parts cover the lists, in order, without overlap.
+        for len in [0, 1, 2, 7, 33] {
+            for limit in [0, 1, 2, 3, 8, 64] {
+                let plan = chunk_plan(len, limit);
+                assert_eq!(plan.first().unwrap().0, 0);
+                assert_eq!(plan.last().unwrap().1, len);
+                for ((_, a), (b, _)) in plan.iter().zip(plan.iter().skip(1)) {
+                    assert_eq!(a, b, "parts of {len} at {limit} touch");
+                }
+                if limit >= 2 {
+                    assert!(
+                        plan.iter().all(|&(a, b)| b - a <= limit),
+                        "a part of {len} at {limit} is over the limit"
+                    );
+                }
+            }
+        }
+    }
+
     /// Where a list stopped, the device-removed report names the commands
     /// between the barriers around it by their markers, and the noted
     /// commands after them: DRED's count may lag the GPU (xcl#1592).
@@ -1383,6 +1489,11 @@ pub(crate) struct HostList {
     /// an earlier list in the submission before any barrier) may have
     /// un-barriered UAV writes pending (`list::barrier`, `barrier_groups`).
     uav_dirty: std::sync::atomic::AtomicBool,
+    /// The UAV barriers this list's copy paths recorded: emitted (scoped to
+    /// the buffer they order) and global ones skipped, since the list was
+    /// made or reset ([`Self::barrier_recorded`], `take_barriers`). The
+    /// frame line reads the mirror of every list's ([`barriers`]).
+    barriers: [AtomicU64; 2],
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads:
     /// shared like `pipelines`.
@@ -2050,6 +2161,7 @@ impl Host {
                 ours: std::sync::atomic::AtomicBool::new(false),
                 upscale_id: AtomicU64::new(0),
                 uav_dirty: std::sync::atomic::AtomicBool::new(true),
+                barriers: Default::default(),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
@@ -2147,14 +2259,17 @@ impl Host {
         // release_held's global lock, delaying other queues. Counted once, by
         // its last part, with all its parts' lists and their times
         // preparing, on the GPU and copying back; the waits between them
-        // count as waiting, as a caller's would.
+        // count as waiting, as a caller's would. The parts
+        // `XTP_SPLIT_SUBMIT` cuts inside a part ([`Host::run_part`]) queue
+        // back to back under the submission lock, with no wait between
+        // them: the fence signal after each is all they add.
         let mut rest = runs;
         let mut parts: Option<Parts> = None;
         loop {
             let (part, next) = rest.split_at(first_repeat(rest));
-            let counted = title.then(|| match next {
-                [] => Title::Last(parts.take()),
-                _ => Title::Part(parts.get_or_insert_default().clone()),
+            let counted = title.then(|| Counting {
+                parts: parts.get_or_insert_default().clone(),
+                last: next.is_empty(),
             });
             self.run_part(part, counted, sync);
             let Some(again) = next.first() else {
@@ -2173,10 +2288,10 @@ impl Host {
     }
 
     /// Runs `runs`, no list among them twice: one submission, a title's
-    /// (or a part of one) with `title`, counted for the frame-rate line as
-    /// it says.
-    fn run_part(&self, runs: &[&HostList], title: Option<Title>, sync: bool) {
-        let is_title = title.is_some();
+    /// (or a part of one) with `counting`, counted for the frame-rate line
+    /// as it says.
+    fn run_part(&self, runs: &[&HostList], counting: Option<Counting>, sync: bool) {
+        let is_title = counting.is_some();
         // One submission at a time from preparation to submission (to
         // copy-back with `XTP_SYNC_SUBMIT`): what a step waits for is
         // decided against the submissions before it.
@@ -2259,7 +2374,6 @@ impl Host {
             let _copy = crate::shadow::cards().then(|| Phase::Copies.enter());
             crate::shadow::cards_around(batch.submission)
         };
-        let (mut pending, touches) = Pending::of(runs, batch.submission);
         // Wait for the background descriptor heap sync before sending the
         // command lists to the GPU (counted in preparing if it was not
         // finished yet).
@@ -2273,100 +2387,143 @@ impl Host {
         let now = std::time::Instant::now();
         let preparing = (now - started).saturating_sub(waited);
         recording.finish(now, waited_now, preparing, &batch.work);
-        pending.preparing = preparing;
-        pending.title = title;
-        // Diagnostics: each list on its own, timed and waited for
-        // (`XTP_GPU_TIMING`).
+        // Where each run's lists end in `lists` (`firsts` has where they
+        // start).
+        let ends: Vec<usize> = firsts
+            .iter()
+            .skip(1)
+            .copied()
+            .chain(std::iter::once(lists.len()))
+            .collect();
+        // `XTP_SPLIT_SUBMIT`: a submission of more lists than the setting
+        // runs in parts, each queued and signalled in order on the same
+        // queue, so that a part's copy-back starts once the GPU has run it,
+        // while the parts after it still run. The steps, snapshots and heap
+        // sync above ran once for the whole submission, as without parts:
+        // only the queueing is cut, and the submission lock is held across
+        // all of it, so a submission from another queue still goes in whole
+        // between submissions, as before.
+        let chunks = chunk_plan(runs.len(), submit_splits());
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() && !firsts.is_empty() {
-            firsts
-                .iter()
-                .zip(firsts.iter().skip(1).chain([&lists.len()]))
-                .map(|(&a, &b)| &lists[a..b])
-                .collect()
-        } else {
-            vec![&lists[..]]
-        };
-        #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        if chunks.len() > 1 {
+            CHUNKS[0].fetch_add(1, Ordering::Relaxed);
+            CHUNKS[1].fetch_add(chunks.len() as u64, Ordering::Relaxed);
+        }
         if let Some(first) = cards.first.take() {
             // SAFETY: closed list, not running; queued before the submission's lists.
             unsafe { self.queue.ExecuteCommandLists(&[Some(first)]) };
         }
-        for (i, group) in groups.iter().enumerate() {
-            *submitted += 1;
-            // Before the GPU may start on it (`Host::executing`).
-            self.executing.store(*submitted, Ordering::SeqCst);
-            let started = std::time::Instant::now();
-            let last_group = i + 1 == groups.len();
-            // SAFETY: closed lists, not running (waited for above); our fence.
-            let signalled = unsafe {
-                if !group.is_empty() {
-                    self.queue.ExecuteCommandLists(group);
-                }
-                if last_group && let Some(last) = cards.last.take() {
-                    self.queue.ExecuteCommandLists(&[Some(last)]);
-                }
-                self.queue.Signal(&self.fence, *submitted)
+        for (part, &(from, to)) in chunks.iter().enumerate() {
+            // What this part's lists wrote and read: its own entry on the
+            // timeline, finished (copied back) once its own fence is there.
+            let (mut pending, touches) = Pending::of(&runs[from..to], batch.submission);
+            // The preparation ran once for the whole submission: counted
+            // once, with its last part.
+            pending.preparing = if part + 1 == chunks.len() {
+                preparing
+            } else {
+                std::time::Duration::ZERO
             };
-            if let Some(awake) = &self.awake {
-                awake.note_submission();
-            }
-            if let Err(e) = signalled {
-                // Nothing would finish it.
-                let recorded: Vec<Recorded> = runs.iter().map(|l| l.recorded()).collect();
-                fail(format_args!(
-                    "a host submission of {} lists was not signalled ({e}){}",
-                    runs.len(),
-                    self.removal_data(runs, &recorded)
-                ));
-            }
+            pending.title = counting.as_ref().map(|c| {
+                let parts = c.parts.clone();
+                if c.last && part + 1 == chunks.len() {
+                    Title::Last(Some(parts))
+                } else {
+                    Title::Part(parts)
+                }
+            });
+            // Where this part's lists sit in `lists` (an empty submission
+            // has none, and still signals its fence value, as before).
+            let first_of = firsts.get(from).copied().unwrap_or(0);
+            let last_of = to
+                .checked_sub(1)
+                .and_then(|i| ends.get(i).copied())
+                .unwrap_or(0);
+            // Diagnostics: each list on its own, timed and waited for
+            // (`XTP_GPU_TIMING`).
             #[cfg(feature = "diagnostics")]
-            if groups.len() > 1 {
-                self.waiting(|| self.wait_gpu(*submitted));
-                if started.elapsed() > std::time::Duration::from_millis(50) {
-                    // SAFETY: a plain query.
-                    let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
-                    let commands = runs[i]
-                        .notes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .len();
-                    tracing::warn!(
-                        ms = started.elapsed().as_millis(),
-                        commands,
-                        "slow host list"
-                    );
-                    for (ms, op) in runs[i].slowest(frequency, 6) {
-                        tracing::warn!("slow list command, {ms:.1} ms: {op}");
+            let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() && to > from {
+                (from..to).map(|i| &lists[firsts[i]..ends[i]]).collect()
+            } else {
+                vec![&lists[first_of..last_of]]
+            };
+            #[cfg(not(feature = "diagnostics"))]
+            let groups = [&lists[first_of..last_of]];
+            for (i, group) in groups.iter().enumerate() {
+                *submitted += 1;
+                // Before the GPU may start on it (`Host::executing`).
+                self.executing.store(*submitted, Ordering::SeqCst);
+                let started = std::time::Instant::now();
+                let last_of_all = part + 1 == chunks.len() && i + 1 == groups.len();
+                // SAFETY: closed lists, not running (waited for above); our fence.
+                let signalled = unsafe {
+                    if !group.is_empty() {
+                        self.queue.ExecuteCommandLists(group);
+                    }
+                    if last_of_all && let Some(last) = cards.last.take() {
+                        self.queue.ExecuteCommandLists(&[Some(last)]);
+                    }
+                    self.queue.Signal(&self.fence, *submitted)
+                };
+                if let Some(awake) = &self.awake {
+                    awake.note_submission();
+                }
+                if let Err(e) = signalled {
+                    // Nothing would finish it.
+                    let recorded: Vec<Recorded> = runs.iter().map(|l| l.recorded()).collect();
+                    fail(format_args!(
+                        "a host submission of {} lists was not signalled ({e}){}",
+                        runs.len(),
+                        self.removal_data(runs, &recorded)
+                    ));
+                }
+                #[cfg(feature = "diagnostics")]
+                if groups.len() > 1 {
+                    self.waiting(|| self.wait_gpu(*submitted));
+                    if started.elapsed() > std::time::Duration::from_millis(50) {
+                        // SAFETY: a plain query.
+                        let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
+                        let commands = runs[from + i]
+                            .notes
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .len();
+                        tracing::warn!(
+                            ms = started.elapsed().as_millis(),
+                            commands,
+                            "slow host list"
+                        );
+                        for (ms, op) in runs[from + i].slowest(frequency, 6) {
+                            tracing::warn!("slow list command, {ms:.1} ms: {op}");
+                        }
                     }
                 }
+                let _ = (i, started);
             }
-            let _ = (i, started);
+            for list in &runs[from..to] {
+                list.last.store(*submitted, Ordering::Release);
+                list.ours.store(!is_title, Ordering::Release);
+                let id = list.take_upscale();
+                if id != 0 {
+                    crate::streamline::submitted(id);
+                }
+            }
+            // `XTP_PLANE_PROBE`: the probes of the lists' depth plane passes
+            // are read once this submission has run.
+            #[cfg(feature = "diagnostics")]
+            runs[from..to]
+                .iter()
+                .for_each(|list| list.twins_submitted(*submitted));
+            self.timeline.push(*submitted, touches, pending);
         }
-        let _ = &firsts;
         if let Some(slot) = cards.slot {
             crate::shadow::cards_submitted(slot, *submitted);
         }
-        for list in runs {
-            list.last.store(*submitted, Ordering::Release);
-            list.ours.store(!is_title, Ordering::Release);
-            let id = list.take_upscale();
-            if id != 0 {
-                crate::streamline::submitted(id);
-            }
-        }
-        // `XTP_PLANE_PROBE`: the probes of the lists' depth plane passes
-        // are read once this submission has run.
-        #[cfg(feature = "diagnostics")]
-        runs.iter()
-            .for_each(|list| list.twins_submitted(*submitted));
-        self.timeline.push(*submitted, touches, pending);
         crate::timestamps::submitted(&self.queue, runs, *submitted, is_title);
         // `XTP_SYNC_SUBMIT`, and timed lists: finished before returning,
         // still one submission at a time.
         #[cfg(feature = "diagnostics")]
-        let sync = sync || groups.len() > 1;
+        let sync = sync || timing();
         if sync {
             self.settle(*submitted);
         }
@@ -3088,6 +3245,38 @@ impl HostList {
         self.uav_dirty.swap(false, Ordering::AcqRel)
     }
 
+    /// Whether an un-barriered UAV write may be pending on this list,
+    /// without clearing it: a barrier scoped to one resource orders that
+    /// resource's writes alone, so the others' stay pending for the next
+    /// global flush ([`Self::take_uav_dirty`]).
+    pub(crate) fn uav_dirty(&self) -> bool {
+        self.uav_dirty.load(Ordering::Acquire)
+    }
+
+    /// Counts a UAV barrier a copy path of this list recorded: `emitted`
+    /// (scoped to the buffer it orders), or a global one skipped because
+    /// nothing was pending. This list's own counts, and the frame line's
+    /// mirror of every list's ([`barriers`]).
+    pub(crate) fn barrier_recorded(&self, emitted: bool) {
+        let [emitted_count, skipped] = &self.barriers;
+        let own = if emitted { emitted_count } else { skipped };
+        own.fetch_add(1, Ordering::Relaxed);
+        if emitted {
+            barriers::emitted();
+        } else {
+            barriers::skipped();
+        }
+    }
+
+    /// The UAV barriers this list's copy paths emitted and skipped since
+    /// the last call (or the list was made).
+    #[cfg(test)]
+    pub(crate) fn take_barriers(&self) -> [u64; 2] {
+        self.barriers
+            .each_ref()
+            .map(|c| c.swap(0, Ordering::Relaxed))
+    }
+
     /// Opens the list for recording again. D3D12 lets a list be reset as
     /// soon as it is submitted (titles record the next frame into it while
     /// the GPU runs this one): what its running submission uses (allocator,
@@ -3165,6 +3354,9 @@ impl HostList {
         self.writer.store(0, Ordering::Relaxed);
         self.upscale_id.store(0, Ordering::Relaxed);
         self.uav_dirty.store(true, Ordering::Relaxed);
+        for count in &self.barriers {
+            count.store(0, Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         {
             *self.notes.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
@@ -3519,6 +3711,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        shadow.note_gpu_written();
         let mut deferred = self.deferred();
         let writes = &mut deferred.buffer_writes;
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
@@ -3545,6 +3738,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        shadow.note_gpu_written();
         let mut deferred = self.deferred();
         deferred
             .buffer_writes
@@ -3563,6 +3757,7 @@ impl HostList {
         address: usize,
         bytes: usize,
     ) {
+        shadow.note_gpu_written();
         let mut deferred = self.deferred();
         deferred
             .buffer_writes
@@ -5174,7 +5369,9 @@ impl Meter {
         let [back_ms, back_mb] =
             [0, 1].map(|i| COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames);
         let dropped = crate::draw::take_dropped() as f64 / frames;
-        let [cbv_copies, cbv_hits] = crate::draw::take_cbv_copies().map(|n| n as f64 / frames);
+        let [cbv_copies, cbv_hits, cbv_flushes] =
+            crate::draw::take_cbv_copies().map(|n| n as f64 / frames);
+        let [uav_barriers, uav_barriers_skipped] = barriers::take().map(|n| n as f64 / frames);
         let indirect = crate::list::take_indirect() as f64 / frames;
         let heap_sync = crate::descriptor::take_synced(frames);
         // The title's threads spend `cpu` and `waited` in submissions; the
@@ -5229,7 +5426,8 @@ impl Meter {
                  longest {longest:.1} ms ({longest_gpu:.1} on the GPU, {longest_lists} lists), \
                  buffer copies {gpu_copies:.0} on the GPU {gpu_copy_mb:.1} MB and \
                  {cpu_copies:.0} on the CPU {cpu_copy_mb:.1} MB, {gpu_writes:.0} in-list writes \
-                 on the GPU, {cbv_copies:.1} GPU CBV copies/frame ({cbv_hits:.1} cache hits/frame), \
+                 on the GPU, {cbv_copies:.1} GPU CBV copies/frame ({cbv_hits:.1} cache \
+                 hits/frame, {cbv_flushes:.1} of them behind an unflushed write), \
                  {draws:.0} draws/frame, dropped {dropped:.0} without a host \
                  pipeline ({making} being made) and {indirect:.0} indirect",
                 submissions = title.submissions,
@@ -5240,11 +5438,17 @@ impl Meter {
                 making = crate::pipeline::making()
             );
             tracing::info!("snapshots per frame: {snapshot_ms:.3} ms");
+            tracing::info!(
+                "UAV barriers per frame for the copy paths: {uav_barriers:.1} emitted \
+                 ({uav_barriers_skipped:.1} skipped, no shader writes pending)"
+            );
             #[cfg(feature = "diagnostics")]
             tracing::info!(
                 calls = SPLITS[0].load(Ordering::Relaxed),
                 waits = SPLITS[1].load(Ordering::Relaxed),
                 wait_us = SPLITS[2].load(Ordering::Relaxed),
+                cut = CHUNKS[0].load(Ordering::Relaxed),
+                parts = CHUNKS[1].load(Ordering::Relaxed),
                 "submission split totals"
             );
             tracing::info!("guards and write watch per frame: {watch_ms:.3} ms");
@@ -5805,6 +6009,34 @@ pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRI
                 pResource: unsafe { std::mem::transmute_copy(resource) },
             }),
         },
+    }
+}
+
+/// The copy paths' UAV barriers since the last frame line: ones emitted
+/// (global ones and ones scoped to the buffer they order), and global ones
+/// skipped because the list had no pending un-barriered shader writes
+/// ([`HostList::uav_dirty`]), so nothing was left for them to order. A
+/// mirror of every list's own counts ([`HostList::barrier_recorded`]): the
+/// tests read a list's own, which other tests' lists do not touch.
+pub(crate) mod barriers {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static EMITTED: AtomicU64 = AtomicU64::new(0);
+    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+    /// Counts a barrier a copy path emitted on some list.
+    pub(crate) fn emitted() {
+        EMITTED.fetch_add(1, Relaxed);
+    }
+
+    /// Counts a global barrier a copy path left out on some list.
+    pub(crate) fn skipped() {
+        SKIPPED.fetch_add(1, Relaxed);
+    }
+
+    /// Emitted and skipped since the last call.
+    pub(crate) fn take() -> [u64; 2] {
+        [EMITTED.swap(0, Relaxed), SKIPPED.swap(0, Relaxed)]
     }
 }
 

@@ -49,6 +49,17 @@ averages.
 `preparing`, `on the GPU`, `copying back` and `waiting` include our present
 copy (one small submission per frame).
 
+Beside it, the `submission split totals` line gives, since start: `calls`,
+`waits` and `wait_us` for the splits before a list named again
+(`Host::run_as`), and, with `XTP_SPLIT_SUBMIT=<n>`, `cut` (submissions cut
+into parts) and `parts` (the parts queued). A submission cut by
+`XTP_SPLIT_SUBMIT` is still one submission on the frame line above (its
+parts' lists and times add up, counted by the last part): its parts each
+signal the host fence when the GPU has run them, so a part's copy-back and
+the waits of the submissions after it for what its lists write start while
+its later parts still run. `0` queued parts over `cut` 0 means the setting
+is off.
+
 Two sums hold: `preparing` + `waiting` + `outside` = `ms/frame` (what the
 title's threads do), and `on the GPU` + `copying back` = `waiting` +
 `overlapped` (where the GPU's work and the copying back went). With

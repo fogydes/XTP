@@ -1257,6 +1257,13 @@ thread_local! {
     /// Set by a test to refuse the title's structures on its own thread,
     /// as `XTP_RT_BUILDS=0` does for a whole run ([`builds_on`]).
     pub(super) static BUILDS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Refits the plan recorded on this thread ([`refit::plan`]).
+    pub(super) static REFITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Builds the plan skipped on this thread.
+    pub(super) static SKIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Set by a test to record every title build whole, as `XTP_RT_REFIT=0`
+    /// does for a whole run ([`refit::on`]).
+    pub(super) static REFITS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The title's builds refused on this thread until dropped.
@@ -1281,6 +1288,342 @@ fn rt_builds_switch_is_off_only_at_zero() {
     assert!(builds_asked(Some("1")));
     assert!(!builds_asked(Some("0")));
     assert!(!builds_asked(Some(" 0 ")));
+}
+
+#[test]
+fn rt_refit_switch_is_off_only_at_zero() {
+    assert!(refit::asked(None));
+    assert!(refit::asked(Some("1")));
+    assert!(!refit::asked(Some("0")));
+    assert!(!refit::asked(Some(" 0 ")));
+}
+
+/// The triangle's geometry without indices, its three float vertices at
+/// `vertices`: a build of it runs no decode pass, so a refit of it reads
+/// the same host addresses its source build did.
+fn float_geometry(vertices: &TitleBuffer) -> Geometry {
+    Geometry {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: 0,
+                IndexFormat: DXGI_FORMAT_UNKNOWN,
+                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                IndexCount: 0,
+                VertexCount: 3,
+                IndexBuffer: 0,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    StartAddress: vertices.address(),
+                    StrideInBytes: 12,
+                },
+            },
+        },
+    }
+}
+
+/// A title update (`PERFORM_UPDATE`, the structure itself as the source) of
+/// the TLAS at `tlas` of the one instance at `instances`.
+fn tlas_refit(tlas: u64, instances: &TitleBuffer) -> Build {
+    let mut desc = tlas_desc(tlas, instances);
+    desc.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
+        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+    desc.SourceAccelerationStructureData = tlas;
+    desc
+}
+
+/// The same for the BLAS at `blas` of `geometry`.
+fn blas_refit(blas: u64, geometry: &Geometry) -> Build {
+    let mut inputs = blas_input(geometry);
+    inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
+        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+    Build {
+        DestAccelerationStructureData: blas,
+        Inputs: inputs,
+        SourceAccelerationStructureData: blas,
+        ..Default::default()
+    }
+}
+
+/// A title refit of a moved instance is mirrored as one: a new generation
+/// at a fraction of a build, and the trace finds the instance where it
+/// moved to.
+#[test]
+fn rt_a_moved_tlas_refit_traces_where_a_rebuild_would() {
+    let test = "rt_a_moved_tlas_refit_traces_where_a_rebuild_would";
+    let Some((gpu, rays)) = dxr(test) else {
+        return;
+    };
+    let World { blas, _inputs, .. } = World::new();
+    let instances = instances_of(&[blas.address()]);
+    let tlas = TitleBuffer::new(1024);
+    let build = TitleList::new();
+    // SAFETY: the title list and the instance buffer are live.
+    unsafe {
+        let mut first = tlas_desc(tlas.address(), &instances);
+        first.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+        assert!(Builder.build(build.this(), &first));
+    }
+    build.run();
+    REFITS.set(0);
+    SKIPS.set(0);
+    // The title moves the instance, then refits.
+    let mut words = instances.words();
+    words[3] = 4f32.to_bits();
+    instances.set_words(|i| words[i]);
+    let refit = TitleList::new();
+    // SAFETY: the title list and the instance buffer are live.
+    unsafe { assert!(Builder.build(refit.this(), &tlas_refit(tlas.address(), &instances))) };
+    refit.run();
+    assert_eq!(REFITS.get(), 1, "the refit was mirrored as one");
+    assert_eq!(SKIPS.get(), 0, "the instance moved: nothing to skip");
+    if !rays {
+        return;
+    }
+    let slot = Descriptor::new(tlas.address());
+    let out = unwritten();
+    let list = TitleList::new();
+    trace(gpu.host(), &list, Scene::Descriptor(slot.handle()), &out);
+    list.run();
+    assert_eq!(
+        out.words(),
+        [0, 0, 1, 2.0f32.to_bits()],
+        "the instance's translation moved the hit, as a rebuild would have"
+    );
+}
+
+/// A title refit of an unchanged TLAS is skipped: no new generation, the
+/// last one published again, and the trace still finds the instance.
+#[test]
+fn rt_an_unchanged_tlas_refit_is_skipped() {
+    let test = "rt_an_unchanged_tlas_refit_is_skipped";
+    let Some((gpu, rays)) = dxr(test) else {
+        return;
+    };
+    let World { blas, _inputs, .. } = World::new();
+    let instances = instances_of(&[blas.address()]);
+    let tlas = TitleBuffer::new(1024);
+    let build = TitleList::new();
+    // SAFETY: the title list and the instance buffer are live.
+    unsafe {
+        let mut first = tlas_desc(tlas.address(), &instances);
+        first.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+        assert!(Builder.build(build.this(), &first));
+    }
+    build.run();
+    REFITS.set(0);
+    SKIPS.set(0);
+    // The first refit: unchanged, but the last generation carried no
+    // verified identity of its instance bytes, so it is recorded as a
+    // refit, which verifies them.
+    let refit = TitleList::new();
+    // SAFETY: the title list and the instance buffer are live.
+    unsafe { assert!(Builder.build(refit.this(), &tlas_refit(tlas.address(), &instances))) };
+    refit.run();
+    assert_eq!(REFITS.get(), 1, "the first refit was recorded as one");
+    let before = registry().structures[&tlas.address()].result.clone();
+    // The second: still unchanged, and the last generation's identity
+    // verified the instance bytes' hash, so it is skipped.
+    let again = TitleList::new();
+    // SAFETY: the title list and the instance buffer are live.
+    unsafe { assert!(Builder.build(again.this(), &tlas_refit(tlas.address(), &instances))) };
+    again.run();
+    assert_eq!(SKIPS.get(), 1, "the unchanged refit was skipped");
+    assert_eq!(REFITS.get(), 1, "no new generation was recorded");
+    assert!(
+        Arc::ptr_eq(&before, &registry().structures[&tlas.address()].result),
+        "the last generation was published again"
+    );
+    if !rays {
+        return;
+    }
+    let slot = Descriptor::new(tlas.address());
+    let out = unwritten();
+    let list = TitleList::new();
+    trace(gpu.host(), &list, Scene::Descriptor(slot.handle()), &out);
+    list.run();
+    assert_eq!(
+        out.words(),
+        hit(),
+        "the skipped refit left the instance in place"
+    );
+}
+
+/// A refit whose instance count changed is outside the update contract:
+/// built whole, as before the refit paths.
+#[test]
+fn rt_a_refit_of_changed_topology_rebuilds() {
+    let test = "rt_a_refit_of_changed_topology_rebuilds";
+    let Some((gpu, rays)) = dxr(test) else {
+        return;
+    };
+    let World { blas, _inputs, .. } = World::new();
+    let instances = instances_of(&[blas.address()]);
+    let tlas = TitleBuffer::new(1024);
+    let build = TitleList::new();
+    // SAFETY: the title list and the instance buffer are live.
+    unsafe {
+        let mut first = tlas_desc(tlas.address(), &instances);
+        first.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+        assert!(Builder.build(build.this(), &first));
+    }
+    build.run();
+    REFITS.set(0);
+    SKIPS.set(0);
+    let two = instances_of(&[blas.address(), blas.address()]);
+    let mut refit = tlas_refit(tlas.address(), &two);
+    refit.Inputs.NumDescs = 2;
+    let other = TitleList::new();
+    // SAFETY: the title list and the instance buffer are live.
+    unsafe { assert!(Builder.build(other.this(), &refit)) };
+    other.run();
+    assert_eq!(
+        REFITS.get(),
+        0,
+        "a different instance count is not an update"
+    );
+    assert_eq!(SKIPS.get(), 0, "a different instance count is not a skip");
+    if !rays {
+        return;
+    }
+    let slot = Descriptor::new(tlas.address());
+    let out = unwritten();
+    let list = TitleList::new();
+    trace(gpu.host(), &list, Scene::Descriptor(slot.handle()), &out);
+    list.run();
+    assert_eq!(
+        out.words(),
+        hit(),
+        "the rebuilt TLAS still holds the instance"
+    );
+}
+
+/// A title refit of a BLAS whose vertices moved in place is mirrored as
+/// one, and a TLAS of it traces the triangle where it moved to.
+#[test]
+fn rt_a_moved_blas_refit_moves_the_triangle() {
+    let test = "rt_a_moved_blas_refit_moves_the_triangle";
+    let Some((gpu, rays)) = dxr(test) else {
+        return;
+    };
+    let vertices = TitleBuffer::new(36);
+    vertices.set_words(|i| POSITIONS[i].to_bits());
+    let geometry = float_geometry(&vertices);
+    let blas = TitleBuffer::new(1024);
+    let tlas = TitleBuffer::new(1024);
+    let instances = instances_of(&[blas.address()]);
+    let build = TitleList::new();
+    // SAFETY: the title list and the CPU arrays are live.
+    unsafe {
+        let mut first = blas_input(&geometry);
+        first.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+        assert!(Builder.build(
+            build.this(),
+            &Build {
+                DestAccelerationStructureData: blas.address(),
+                Inputs: first,
+                ..Default::default()
+            }
+        ));
+        assert!(Builder.build(build.this(), &tlas_desc(tlas.address(), &instances)));
+    }
+    build.run();
+    REFITS.set(0);
+    SKIPS.set(0);
+    // The title moves the triangle four units right, then refits.
+    vertices.set_words(|i| match i % 3 {
+        0 => (POSITIONS[i] + 4.).to_bits(),
+        _ => POSITIONS[i].to_bits(),
+    });
+    let refit = TitleList::new();
+    // SAFETY: the title list and the vertex buffer are live.
+    unsafe { assert!(Builder.build(refit.this(), &blas_refit(blas.address(), &geometry))) };
+    refit.run();
+    assert_eq!(REFITS.get(), 1, "the refit was mirrored as one");
+    assert_eq!(SKIPS.get(), 0, "the vertices moved: nothing to skip");
+    if !rays {
+        return;
+    }
+    // A new TLAS to capture the refitted BLAS.
+    let build = TitleList::new();
+    // SAFETY: the title list and the instance buffer are live.
+    unsafe { assert!(Builder.build(build.this(), &tlas_desc(tlas.address(), &instances))) };
+    build.run();
+    let slot = Descriptor::new(tlas.address());
+    let out = unwritten();
+    let list = TitleList::new();
+    trace(gpu.host(), &list, Scene::Descriptor(slot.handle()), &out);
+    list.run();
+    assert_eq!(
+        out.words(),
+        [0, 0, 1, 2.0f32.to_bits()],
+        "the moved triangle left the first ray and is hit at its translation"
+    );
+}
+
+/// A title refit of an unchanged BLAS is skipped, as a TLAS's is: the last
+/// generation published again, and the trace still finds the triangle.
+#[test]
+fn rt_an_unchanged_blas_refit_is_skipped() {
+    let test = "rt_an_unchanged_blas_refit_is_skipped";
+    let Some((gpu, rays)) = dxr(test) else {
+        return;
+    };
+    let vertices = TitleBuffer::new(36);
+    vertices.set_words(|i| POSITIONS[i].to_bits());
+    let geometry = float_geometry(&vertices);
+    let blas = TitleBuffer::new(1024);
+    let tlas = TitleBuffer::new(1024);
+    let instances = instances_of(&[blas.address()]);
+    let build = TitleList::new();
+    // SAFETY: the title list and the CPU arrays are live.
+    unsafe {
+        let mut first = blas_input(&geometry);
+        first.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+        assert!(Builder.build(
+            build.this(),
+            &Build {
+                DestAccelerationStructureData: blas.address(),
+                Inputs: first,
+                ..Default::default()
+            }
+        ));
+        assert!(Builder.build(build.this(), &tlas_desc(tlas.address(), &instances)));
+    }
+    build.run();
+    REFITS.set(0);
+    SKIPS.set(0);
+    // The first refit, recorded as one: it verifies the vertex bytes' hash.
+    let refit = TitleList::new();
+    // SAFETY: the title list and the vertex buffer are live.
+    unsafe { assert!(Builder.build(refit.this(), &blas_refit(blas.address(), &geometry))) };
+    refit.run();
+    assert_eq!(REFITS.get(), 1, "the first refit was recorded as one");
+    let before = registry().structures[&blas.address()].result.clone();
+    // The second: unchanged and verified, so skipped.
+    let again = TitleList::new();
+    // SAFETY: the title list and the vertex buffer are live.
+    unsafe { assert!(Builder.build(again.this(), &blas_refit(blas.address(), &geometry))) };
+    again.run();
+    assert_eq!(SKIPS.get(), 1, "the unchanged refit was skipped");
+    assert_eq!(REFITS.get(), 1, "no new generation was recorded");
+    assert!(
+        Arc::ptr_eq(&before, &registry().structures[&blas.address()].result),
+        "the last generation was published again"
+    );
+    if !rays {
+        return;
+    }
+    let slot = Descriptor::new(tlas.address());
+    let out = unwritten();
+    let list = TitleList::new();
+    trace(gpu.host(), &list, Scene::Descriptor(slot.handle()), &out);
+    list.run();
+    assert_eq!(
+        out.words(),
+        hit(),
+        "the skipped refit left the triangle in place"
+    );
 }
 
 /// With the title's structures off (`XTP_RT_BUILDS=0`), its BLAS and TLAS

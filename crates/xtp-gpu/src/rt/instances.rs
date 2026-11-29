@@ -64,6 +64,15 @@ impl UploadMap {
         *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&map);
         Some(map)
     }
+
+    /// The BLAS result the table names at the title address `address`.
+    pub(super) fn result_at(&self, address: u64) -> Option<&Arc<ResultBuffer>> {
+        // Sorted: `resolve` collects a `BTreeMap`.
+        self.generations
+            .binary_search_by(|(a, _)| a.cmp(&address))
+            .ok()
+            .map(|i| &self.generations[i].1)
+    }
 }
 
 /// BLAS referenced by the latest execution of this TLAS generation. Each
@@ -232,10 +241,14 @@ pub(super) fn rewrite(
     // inputs and output, and the transition orders rewrite stores before the DXR build.
     // The title's instances need no transition to be read as a UAV: a buffer in the common
     // state is promoted to it, and one a title shader wrote earlier in the submission
-    // already is (a COMMON -> UNORDERED_ACCESS barrier would name the wrong state).
+    // already is (a COMMON -> UNORDERED_ACCESS barrier would name the wrong state). The
+    // flush of those writers is recorded only when one is pending (#131); the queue
+    // orders everything earlier.
     unsafe {
         let gpu = dst.GetGPUVirtualAddress();
-        rec.commands.ResourceBarrier(&[uav_barrier()]);
+        if rec.list.take_uav_dirty() {
+            rec.commands.ResourceBarrier(&[uav_barrier()]);
+        }
         rec.commands.SetComputeRootSignature(&pass.root);
         rec.commands.SetPipelineState(&pass.pso);
         rec.commands

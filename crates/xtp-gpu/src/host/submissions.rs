@@ -1002,3 +1002,59 @@ fn a_split_submission_waits_between_its_parts_outside_the_lock() {
     host.drain();
     assert!(!named.get().running() && !other.get().running());
 }
+
+/// `XTP_SPLIT_SUBMIT`: a submission of more lists than the setting's runs
+/// in parts — one timeline entry (one fence value) per part, queued back to
+/// back in order on the queue — and its lists run once each, in order. In a
+/// child process: the setting is read once per process
+/// (`XTP_TEST_SPLIT_SUBMIT` marks the child).
+#[test]
+fn a_submission_asks_for_parts_of_at_most_n_lists() {
+    const CHILD: &str = "XTP_TEST_SPLIT_SUBMIT";
+    let test = "host::submissions::a_submission_asks_for_parts_of_at_most_n_lists";
+    if std::env::var_os(CHILD).is_some() {
+        let want = std::env::var("XTP_SPLIT_SUBMIT")
+            .ok()
+            .filter(|v| v == "2")
+            .map_or(1, |_| 2);
+        let _serial = serial();
+        let Some(gpu) = device(test) else { return };
+        let host = gpu.host();
+        let labels: [&'static u64; 4] = [(); 4].map(|()| &*Box::leak(Box::new(0u64)));
+        let lists: Vec<HostList> = (0..4)
+            .map(|i| {
+                let list = host.new_list().unwrap();
+                list.defer_write(ptr(labels[i]), Written::Value(i as u64 + 1), 8);
+                list.close();
+                list
+            })
+            .collect();
+        let runs: Vec<&HostList> = lists.iter().collect();
+        let mut gate = Gate::close(host);
+        host.submit(&runs);
+        // Held by the gate: one timeline entry per part, nothing run yet.
+        assert_eq!(host.timeline.len(), want, "parts on the timeline");
+        assert_eq!(labels.map(word), [0; 4], "nothing written yet");
+        gate.open();
+        host.drain();
+        assert_eq!(labels.map(word), [1, 2, 3, 4], "each list ran, in order");
+        assert_eq!(host.timeline.len(), 0, "finished");
+        return;
+    }
+    let _serial = serial();
+    let Some(_gpu) = device(test) else { return };
+    for split in ["", "2"] {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("XTP_SPLIT_SUBMIT", split)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "XTP_SPLIT_SUBMIT={split}: {stderr}"
+        );
+    }
+}
