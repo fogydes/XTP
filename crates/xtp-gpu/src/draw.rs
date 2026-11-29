@@ -7113,19 +7113,31 @@ void main(uint3 id : SV_DispatchThreadID) {{
         shadow.gpu_writes(&second, base, CBV_SPAN + 16);
         let _ = take_cbv_copies();
         let first = state.root_cbv(&second, address).unwrap();
-        // A new list: the flag starts set, the first copy flushes.
-        assert!(!second.take_uav_dirty(), "the first copy consumed the flag");
+        // A new list: the flag starts set, the first copy flushes — a
+        // targeted barrier, which leaves the flag set for the next global
+        // flush (writes to other resources may still be pending).
         let shifted = state.root_cbv(&second, address + 16).unwrap();
         assert_ne!(shifted, first, "another source offset, another copy");
-        // Nothing pending since that flush: the second one does not flush.
-        second.mark_uav_dirty();
+        // Nothing consumed the flag, so this copy flushes too — a targeted
+        // one, scoped to the copied buffer, not a global drain.
         let third = state.root_cbv(&second, address + 32).unwrap();
         assert_ne!(third, first);
+        assert!(
+            second.take_uav_dirty(),
+            "the copies leave the flag for the next global flush"
+        );
+        // The flag consumed above stood for a global flush; the next copy
+        // has nothing pending and does not flush.
+        let fourth = state.root_cbv(&second, address + 48).unwrap();
+        assert_ne!(fourth, first);
+        second.mark_uav_dirty();
+        let fifth = state.root_cbv(&second, address + 64).unwrap();
+        assert_ne!(fifth, first);
         let [copies, _hits, flushes] = take_cbv_copies();
         assert_eq!(
             (copies, flushes),
-            (3, 2),
-            "only the copies behind unflushed writes flush"
+            (5, 4),
+            "copies flush while writes are pending, and stop when none is"
         );
         // SAFETY: the mapped output lives through the dispatch.
         reader.dispatch(&second, Bind::Cbv(first), unsafe {
