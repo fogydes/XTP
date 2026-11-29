@@ -4,7 +4,7 @@
 //! descriptor long tail), R3 (strides from `used_kind`, else from the
 //! host's runtime stride table: [`Lower::stride_entry`]).
 
-use super::{Lower, Val, Why};
+use super::{Lower, Parts, Val, Why};
 use crate::emit::bitcode::{Attr, Bin, V, pred};
 use crate::emit::{REMAPPED_SLOT, STRIDE_HEADER, StrideEntry};
 use crate::gfx10::{Fields, NULL, Operand};
@@ -14,6 +14,43 @@ use crate::resource::{Address, Site, Source};
 
 /// What the refusal of a buffer read by element without a stride says.
 pub(super) const UNKNOWN_STRIDE: Why = "a structured buffer of unknown stride";
+
+/// The slots of each table the program reads descriptors from, sorted by
+/// root slot: one past the last place its used-resource entries name, and
+/// one past the last constant place a descriptor load reads (the traced
+/// scalar loads whose address has no run-time part; a load's place counted
+/// here is `offset >> 5`, which a `first` of up to seven dwords within the
+/// loaded dwords never passes). A table made afresh must hold them all
+/// (`draw.rs` `tables` copies as many, and [`Lower::within_table`] bounds
+/// an index by them): the used-resource entries name range starts, and a
+/// load inside a range, past its last start, would otherwise read a slot
+/// not copied — whatever the next allocation put there (the fork's WARP
+/// test `6d65a930c2`, face-animation.md §6).
+pub(super) fn table_slots(x: &Parts) -> Vec<(u8, u32)> {
+    use crate::native::RootType;
+    let mut out: std::collections::HashMap<u8, u32> = std::collections::HashMap::new();
+    for u in x.native.used.iter().filter(|u| u.root == RootType::Table) {
+        let n = u.table_offset_dwords / 8 + 1;
+        out.entry(u.slot)
+            .and_modify(|s| *s = (*s).max(n))
+            .or_insert(n);
+    }
+    for (_, a) in x.res.scalar.iter() {
+        let Some(rp) = x.native.layout.get(a.param) else {
+            continue;
+        };
+        if rp.root != RootType::Table || a.dynamic.is_some() {
+            continue;
+        }
+        let n = (a.offset >> 5) + 1;
+        out.entry(rp.slot)
+            .and_modify(|s| *s = (*s).max(n))
+            .or_insert(n);
+    }
+    let mut out: Vec<(u8, u32)> = out.into_iter().collect();
+    out.sort_unstable();
+    out
+}
 
 /// What the refusal of a buffer read by element with a known stride of 1
 /// to 3 bytes says (an R8 or R16 structured buffer, watch.md item 318):
@@ -120,6 +157,14 @@ impl<'a> Lower<'a> {
                     && u.table_offset_dwords <= dword
             })
             .max_by_key(|u| u.table_offset_dwords)
+    }
+
+    /// [`table_slots`]' count for the table at root slot `slot`.
+    fn table_slot_count(&self, slot: u8) -> u32 {
+        self.table_slots
+            .iter()
+            .find(|(s, _)| *s == slot)
+            .map_or(1, |&(_, n)| n)
     }
 
     /// Whether [`Self::handle`] gives each lane a heap index of its own for
@@ -678,12 +723,11 @@ impl<'a> Lower<'a> {
     /// of two, was B's first).
     ///
     /// The table's slots are those the host makes afresh (`draw.rs`
-    /// `tables`): one per descriptor up to the last its root parameter's
-    /// used-resource entries name, the same entries the program has here.
-    /// The descriptor's place in the table is `at` less the root
-    /// parameter's address: the offset alone, bounded by the table's slots
-    /// before any slot is formed of it. A title table (not marked) is left
-    /// as it is, its slots are the title's.
+    /// `tables`): one per descriptor up to the last place the program reads
+    /// ([`table_slots`]). The descriptor's place in the table is `at` less
+    /// the root parameter's address: the offset alone, bounded by the
+    /// table's slots before any slot is formed of it. A title table (not
+    /// marked) is left as it is, its slots are the title's.
     ///
     /// Whether the table is remapped is its base's: the root parameter's
     /// user data, before the program adds its offsets. Codex review of
@@ -706,15 +750,7 @@ impl<'a> Lower<'a> {
             // The heaps themselves: never remapped.
             return Ok(index);
         };
-        let slots = self
-            .x
-            .native
-            .used
-            .iter()
-            .filter(|u| u.root == RootType::Table && u.slot == rp.slot)
-            .map(|u| u.table_offset_dwords / 8 + 1)
-            .max()
-            .unwrap_or(1);
+        let slots = self.table_slot_count(rp.slot);
         let Val::I32(base) = self.user(at.param, 0) else {
             return Err("a descriptor outside the heaps");
         };

@@ -727,6 +727,14 @@ fn encode(s: &HostShader) -> Vec<u8> {
     word(&mut out, u32::from(s.stride_table));
     word(&mut out, u32::from(s.run_time_buffers));
     word(&mut out, s.group_base.unwrap_or(u32::MAX));
+    // The slots of each table the program reads descriptors from
+    // (`HostShader::table_slots`), as (slot, count) pairs.
+    word(&mut out, s.table_slots.len() as u32);
+    for &(slot, count) in &s.table_slots {
+        for v in [u32::from(slot), count] {
+            word(&mut out, v);
+        }
+    }
     out
 }
 
@@ -795,6 +803,14 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         n if n <= 60 && n.is_multiple_of(4) => Some(n),
         _ => return None,
     };
+    let table_slots = {
+        let n = r.word()? as usize;
+        let mut out = Vec::with_capacity(n.min(64));
+        for _ in 0..n {
+            out.push((u8::try_from(r.word()?).ok()?, r.word()?));
+        }
+        out
+    };
     r.0.is_empty().then_some(HostShader {
         group_base,
         stage,
@@ -807,6 +823,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         stride_table,
         run_time_buffers,
+        table_slots,
     })
 }
 
@@ -882,6 +899,7 @@ mod tests {
             root_uavs: vec![1],
             stride_table: true,
             run_time_buffers: 3,
+            table_slots: Vec::new(),
             group_base: Some(12),
         }
     }

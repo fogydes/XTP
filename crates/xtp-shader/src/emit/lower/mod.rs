@@ -128,6 +128,10 @@ pub(crate) struct Lowered {
     /// Buffers read (and written) through view-heap slots the program
     /// picks at run time ([`super::RUN_TIME_READS`], [`super::RUN_TIME_WRITES`]).
     pub run_time_buffers: u8,
+    /// The slots of each table the program reads descriptors from
+    /// ([`descriptor::table_slots`]): the host makes a table afresh with as
+    /// many, and `within_table` bounds an index by them.
+    pub table_slots: Vec<(u8, u32)>,
     pub user_data: Vec<UserData>,
     pub group_base: Option<u32>,
     pub samplers: Vec<[u32; 4]>,
@@ -306,6 +310,8 @@ struct Lower<'a> {
     entries: HashMap<(usize, Site, u8), descriptor::Entry>,
     /// [`Lowered::run_time_buffers`] so far.
     run_time_buffers: u8,
+    /// [`Lowered::table_slots`], read while lowering ([`Lower::within_table`]).
+    table_slots: Vec<(u8, u32)>,
     /// [`Lowered::integer_loads`] so far.
     #[cfg(test)]
     integer_loads: u32,
@@ -901,6 +907,7 @@ impl<'a> Lower<'a> {
             handles: HashMap::new(),
             entries: HashMap::new(),
             run_time_buffers: 0,
+            table_slots: descriptor::table_slots(x),
             #[cfg(test)]
             integer_loads: 0,
             edges: HashMap::new(),
@@ -1146,6 +1153,7 @@ impl<'a> Lower<'a> {
             root_uavs,
             stride_table,
             run_time_buffers: self.run_time_buffers,
+            table_slots: self.table_slots,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]

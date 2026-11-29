@@ -143,6 +143,7 @@ fn host_shader(mut l: super::lower::Lowered) -> HostShader {
         root_uavs: l.root_uavs,
         stride_table: l.stride_table,
         run_time_buffers: l.run_time_buffers,
+        table_slots: l.table_slots,
     }
 }
 
@@ -799,6 +800,7 @@ fn known_strides_read_raw_views_with_xtp_raw_structured() {
         root_uavs: plain.root_uavs,
         stride_table: false,
         run_time_buffers: plain.run_time_buffers,
+        table_slots: Vec::new(),
     };
     // With the table: its raw views (each slot's own here), stride 16.
     let table = {
@@ -821,6 +823,7 @@ fn known_strides_read_raw_views_with_xtp_raw_structured() {
             root_uavs: l.root_uavs,
             stride_table: true,
             run_time_buffers: l.run_time_buffers,
+            table_slots: Vec::new(),
         }
     };
     let own = |slot| StrideEntry {
@@ -904,16 +907,28 @@ fn remapped_tables_are_read_inside_their_own_slots() {
             host_shader(lowered_using(&constant, used(), ONE_THREAD, TABLE).unwrap()),
         ),
     ];
-    let (a, b): (Vec<u32>, Vec<u32>) = ((100..164).collect(), (200..264).collect());
-    // Table A in slots 0 and 1, table B after it in slots 2 and 3, as the
-    // host makes adjacent remapped tables; the raw views of A[1] and B[0]
-    // in slots 4 and 5.
-    let (raw_a, entry_a) = raw_view_of(1, 4, (0, 16, 16));
-    let (raw_b, entry_b) = raw_view_of(2, 5, (0, 16, 16));
+    let (a, b, c): (Vec<u32>, Vec<u32>, Vec<u32>) = (
+        (100..164).collect(),
+        (200..264).collect(),
+        (300..364).collect(),
+    );
+    // Table A in slots 0 to 2 and table B after it in slots 3 and 4, as the
+    // host makes adjacent remapped tables. A's third slot holds the title's
+    // own descriptor at A + 0x40, which the constant program reads: the
+    // host copies as many slots as the program loads, so it is the heap's
+    // next descriptor, as the console reads it — here a view of `c`, not
+    // B's first (the raw views of A[1], B[0] and C in slots 5 to 7).
+    let (raw_a, entry_a) = raw_view_of(1, 5, (0, 16, 16));
+    let (raw_b, entry_b) = raw_view_of(3, 6, (0, 16, 16));
+    let (raw_c, entry_c) = raw_view_of(2, 7, (0, 16, 16));
     let views = [
         View::RawUav(4),
         View::Buffer {
             data: &a,
+            stride: Stride::Structured(16),
+        },
+        View::Buffer {
+            data: &c,
             stride: Stride::Structured(16),
         },
         View::Buffer {
@@ -923,6 +938,7 @@ fn remapped_tables_are_read_inside_their_own_slots() {
         View::RawUav(4),
         raw_a,
         raw_b,
+        raw_c,
     ];
     let out = StrideEntry {
         stride: 0,
@@ -933,14 +949,16 @@ fn remapped_tables_are_read_inside_their_own_slots() {
     let entries = [
         out,
         entry_a,
+        entry_c,
         entry_b,
+        StrideEntry::NONE,
         StrideEntry::NONE,
         StrideEntry::NONE,
         StrideEntry::NONE,
     ];
     let remapped = super::REMAPPED_SLOT << 5;
     // [1, 4] of 16-byte elements: dword 5.
-    let (of_a, of_b) = (a[5], b[5]);
+    let (of_a, of_c) = (a[5], c[5]);
     let (_one, hosts) = hosts();
     for (name, host) in &hosts {
         for (how, cs) in &shaders {
@@ -977,14 +995,18 @@ fn remapped_tables_are_read_inside_their_own_slots() {
                 );
                 assert_eq!(
                     read(1, 0),
-                    of_b,
+                    of_c,
                     "a title table's array goes on, {how} on {name}"
                 );
             } else {
-                assert_eq!(read(0, remapped), 0, "A[2] is not B[0], {how} on {name}");
+                assert_eq!(
+                    read(0, remapped),
+                    of_c,
+                    "A[2] is the title's own next descriptor, not B[0], {how} on {name}"
+                );
                 assert_eq!(
                     read(0, 0),
-                    of_b,
+                    of_c,
                     "a title table's array goes on, {how} on {name}"
                 );
             }
@@ -1043,16 +1065,26 @@ fn nested_joins_read_a_remapped_table_inside_its_own_slots() {
     }
     let past = host_shader(lowered_using(past, used(), ONE_THREAD, TABLE).unwrap());
     let inside = host_shader(lowered_using(&inside, used(), ONE_THREAD, TABLE).unwrap());
-    let (a, b): (Vec<u32>, Vec<u32>) = ((100..164).collect(), (200..264).collect());
+    let (a, b, c): (Vec<u32>, Vec<u32>, Vec<u32>) = (
+        (100..164).collect(),
+        (200..264).collect(),
+        (300..364).collect(),
+    );
     // As in `remapped_tables_are_read_inside_their_own_slots`: A in slots
-    // 0 and 1, B after it in slots 2 and 3, the raw views of A[1] and B[0]
-    // in slots 4 and 5.
-    let (raw_a, entry_a) = raw_view_of(1, 4, (0, 16, 16));
-    let (raw_b, entry_b) = raw_view_of(2, 5, (0, 16, 16));
+    // 0 to 2 — the title's own descriptor at A + 0x40, a view of `c`, in
+    // slot 2 — B after it in slots 3 and 4, the raw views of A[1], B[0]
+    // and C in slots 5 to 7.
+    let (raw_a, entry_a) = raw_view_of(1, 5, (0, 16, 16));
+    let (raw_b, entry_b) = raw_view_of(3, 6, (0, 16, 16));
+    let (raw_c, entry_c) = raw_view_of(2, 7, (0, 16, 16));
     let views = [
         View::RawUav(4),
         View::Buffer {
             data: &a,
+            stride: Stride::Structured(16),
+        },
+        View::Buffer {
+            data: &c,
             stride: Stride::Structured(16),
         },
         View::Buffer {
@@ -1062,6 +1094,7 @@ fn nested_joins_read_a_remapped_table_inside_its_own_slots() {
         View::RawUav(4),
         raw_a,
         raw_b,
+        raw_c,
     ];
     let out = StrideEntry {
         stride: 0,
@@ -1072,14 +1105,16 @@ fn nested_joins_read_a_remapped_table_inside_its_own_slots() {
     let entries = [
         out,
         entry_a,
+        entry_c,
         entry_b,
+        StrideEntry::NONE,
         StrideEntry::NONE,
         StrideEntry::NONE,
         StrideEntry::NONE,
     ];
     let remapped = super::REMAPPED_SLOT << 5;
     // [1, 4] of 16-byte elements: dword 5.
-    let (of_a, of_b) = (a[5], b[5]);
+    let (of_a, of_c) = (a[5], c[5]);
     let (_one, hosts) = hosts();
     for (name, host) in &hosts {
         let read = |cs: &HostShader, path: u32, table: u32| {
@@ -1088,8 +1123,8 @@ fn nested_joins_read_a_remapped_table_inside_its_own_slots() {
         for path in 0..3 {
             assert_eq!(
                 read(&past, path, remapped),
-                0,
-                "A[2] is not B[0], path {path} on {name}"
+                of_c,
+                "A[2] is the title's own next descriptor, not B[0], path {path} on {name}"
             );
         }
         assert_eq!(
@@ -1099,7 +1134,7 @@ fn nested_joins_read_a_remapped_table_inside_its_own_slots() {
         );
         assert_eq!(
             read(&past, 2, 0),
-            of_b,
+            of_c,
             "a title table's array goes on, on {name}"
         );
     }
