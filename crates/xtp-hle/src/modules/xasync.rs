@@ -2179,7 +2179,7 @@ mod tests {
         assert_eq!(
             XAsyncBegin(
                 block,
-                std::ptr::null_mut(),
+                (context as *const Context).cast_mut().cast(),
                 std::ptr::null(),
                 std::ptr::null(),
                 Some(provider)
@@ -2276,7 +2276,7 @@ mod tests {
         assert_eq!(
             XAsyncBegin(
                 block,
-                std::ptr::null_mut(),
+                (context as *const Context).cast_mut().cast(),
                 std::ptr::null(),
                 std::ptr::null(),
                 Some(provider)
@@ -2362,7 +2362,7 @@ mod tests {
         assert_eq!(
             XAsyncBegin(
                 block,
-                std::ptr::null_mut(),
+                (context as *const Context).cast_mut().cast(),
                 std::ptr::null(),
                 std::ptr::null(),
                 Some(provider)
