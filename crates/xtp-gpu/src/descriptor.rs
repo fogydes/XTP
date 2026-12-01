@@ -2025,15 +2025,72 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
+    /// Entries of views without a resource, oldest first, with the
+    /// generation each was made at: past [`ownerless_cap`] the oldest are
+    /// freed for reuse ([`Views::entry_kept`]).
+    ownerless: std::collections::VecDeque<(u32, u32)>,
 }
 
-#[cfg(windows)]
 impl Views {
     fn live(&self, key: u64) -> Option<&View> {
         let index = key as u32;
         let (view, generation) = self.list.get(index as usize)?;
         (key != 0 && *generation == (key >> 32) as u32 && self.index.get(view) == Some(&index))
             .then_some(view)
+    }
+
+    /// The entry of `view` (a new one, or a freed one reused) and the
+    /// generation it was made at, keeping at most `cap` entries of views
+    /// without a resource (`0` keeps all): past it the oldest go stale,
+    /// and a descriptor naming one reads as no view ([`Views::live`]),
+    /// like one naming a resource the title released.
+    fn entry_kept(&mut self, view: View, cap: usize) -> (u32, u32) {
+        let ownerless =
+            view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
+        let fresh = !self.index.contains_key(&view);
+        let i = match self.index.get(&view) {
+            Some(&i) => i,
+            None => {
+                let i = match self.free.pop() {
+                    Some(i) => {
+                        self.list[i as usize].0 = view.clone();
+                        i
+                    }
+                    None => {
+                        self.list.push((view.clone(), 1));
+                        self.list.len() as u32 - 1
+                    }
+                };
+                for r in view.resources().into_iter().filter(|&r| r != 0) {
+                    self.by_resource.entry(r).or_default().push(i);
+                }
+                self.index.insert(view, i);
+                i
+            }
+        };
+        let generation = self.list[i as usize].1;
+        if ownerless && fresh {
+            self.ownerless.push_back((i, generation));
+            while cap != 0 && self.ownerless.len() > cap {
+                let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
+                self.free_ownerless(i, generation);
+            }
+        }
+        (i, generation)
+    }
+
+    /// Frees entry `i` if it still holds the view it had at `generation`
+    /// (it may have been freed and made again for another view since).
+    fn free_ownerless(&mut self, i: u32, generation: u32) {
+        let Some((view, current)) = self.list.get(i as usize).cloned() else {
+            return;
+        };
+        if current != generation || self.index.get(&view) != Some(&i) {
+            return;
+        }
+        self.index.remove(&view);
+        self.list[i as usize].1 = generation.wrapping_add(1).max(1);
+        self.free.push(i);
     }
 }
 
@@ -2044,8 +2101,27 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
+    ownerless: std::collections::VecDeque::new(),
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+
+/// How many table entries of views without a resource are kept
+/// ([`Views::ownerless`]): `XTP_OWNERLESS_VIEWS`, else 1048576 (`0` keeps
+/// all, as before). Constant buffer views and views of placed memory have
+/// no resource object to release their entries: the title writes them at
+/// ever new addresses, some 15,000 a second in the world, and kept for the
+/// run they took 16.7 GB of RAM after 70 minutes and the frame rate fell
+/// by half. A descriptor names the view it was written with for a frame or
+/// a few, so the oldest of a million are long out of use.
+fn ownerless_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("XTP_OWNERLESS_VIEWS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1 << 20)
+    })
+}
 
 impl View {
     /// The resource objects the view names.
@@ -2080,27 +2156,7 @@ fn record(handle: u64, view: View) {
     } else {
         drop(existing);
         let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        let i = match views.index.get(&view) {
-            Some(&i) => i,
-            None => {
-                let i = match views.free.pop() {
-                    Some(i) => {
-                        views.list[i as usize].0 = view.clone();
-                        i
-                    }
-                    None => {
-                        views.list.push((view.clone(), 1));
-                        views.list.len() as u32 - 1
-                    }
-                };
-                for r in view.resources().into_iter().filter(|&r| r != 0) {
-                    views.by_resource.entry(r).or_default().push(i);
-                }
-                views.index.insert(view, i);
-                i
-            }
-        };
-        let generation = views.list[i as usize].1;
+        let (i, generation) = views.entry_kept(view, ownerless_cap());
         {
             let _records = records_written();
             let header = [VIEW_TAG, i, generation];
@@ -2801,6 +2857,61 @@ mod tests {
     fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
+    }
+
+    /// Entries of views no resource releases stay under their cap: the
+    /// oldest go stale, the newest still name their views, entries are
+    /// reused rather than added, and views of resources are never dropped.
+    #[test]
+    fn ownerless_entries_are_capped() {
+        let mut views = Views {
+            list: Vec::new(),
+            index: std::collections::BTreeMap::new(),
+            by_resource: std::collections::BTreeMap::new(),
+            free: Vec::new(),
+            ownerless: std::collections::VecDeque::new(),
+        };
+        let placed = |n: u32| View::Placed(false, [n; 14], [n; 16]);
+        let named = |views: &Views, words: (u32, u32), view: &View| {
+            views
+                .list
+                .get(words.0 as usize)
+                .is_some_and(|(v, g)| *g == words.1 && v == view)
+        };
+        let words: Vec<(u32, u32)> = (0..10).map(|n| views.entry_kept(placed(n), 4)).collect();
+        assert_eq!(views.index.len(), 4, "four kept");
+        assert!(
+            views.list.len() <= 5,
+            "entries reused, not added: {}",
+            views.list.len()
+        );
+        for n in 0..6 {
+            assert!(
+                !named(&views, words[n as usize], &placed(n)),
+                "entry {n} stale"
+            );
+        }
+        for n in 6..10 {
+            assert!(
+                named(&views, words[n as usize], &placed(n)),
+                "entry {n} kept"
+            );
+        }
+        // The same view written again keeps its words.
+        assert_eq!(views.entry_kept(placed(9), 4), words[9]);
+        // A view of a resource is freed with the resource only.
+        let shader = View::Shader(0x1234, None);
+        let kept = views.entry_kept(shader.clone(), 4);
+        for n in 10..40 {
+            views.entry_kept(placed(n), 4);
+        }
+        assert!(named(&views, kept, &shader));
+        assert!(views.list.len() <= 6);
+        // 0 keeps them all.
+        for n in 40..60 {
+            views.entry_kept(placed(n), 0);
+        }
+        assert_eq!(views.index.len(), 1 + 4 + 20);
     }
 
     #[test]
@@ -4158,6 +4269,7 @@ mod tests {
             index: Default::default(),
             by_resource: Default::default(),
             free: vec![0],
+            ownerless: Default::default(),
         };
         assert!(vacant.live(2 << 32).is_none());
     }

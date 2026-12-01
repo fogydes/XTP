@@ -251,6 +251,9 @@ pub extern "system" fn XMemVirtualAlloc(
             0
         },
     };
+    // Write-combined (the console's 0x400): the title's CPU writes the
+    // memory and does not read it (`xtp_gpu::title_memory_write_combined`).
+    let write_combined = protect & 0x400 != 0;
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
         p => p,
@@ -328,6 +331,9 @@ pub extern "system" fn XMemVirtualAlloc(
         // a reservation the title placed itself, which they take for a
         // placeholder until then.
         remapped(at as usize, size);
+        if write_combined {
+            xtp_gpu::title_memory_write_combined(at as usize, size);
+        }
     }
     if base.is_null() {
         tracing::debug!(
@@ -572,6 +578,9 @@ pub extern "system" fn title_virtual_alloc(
             uma::committed(from as usize, size);
         }
         remapped(from as usize, size);
+        if protect & 0x400 != 0 {
+            xtp_gpu::title_memory_write_combined(from as usize, size);
+        }
     }
     at
 }
@@ -624,6 +633,9 @@ fn free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     };
     if done {
         remapped(at, len);
+        if kind & (MEM_RELEASE | MEM_DECOMMIT) != 0 && !placeholders {
+            xtp_gpu::title_memory_released(at, len);
+        }
     }
     if !placeholders {
         ledger::note(|l| {
