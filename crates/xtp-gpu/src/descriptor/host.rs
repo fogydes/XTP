@@ -3558,6 +3558,82 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
     }
 }
 
+/// The title GPU address a shader finds in a descriptor: where a buffer view
+/// or constant buffer starts, or the acceleration structure address of a
+/// ray-tracing SRV (no resource object: the view's description holds it).
+/// Ported from a VIctory fork (`victory-gpu/src/descriptor/host.rs::view_address`).
+pub(crate) fn view_address(view: &View) -> Option<u64> {
+    const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    match view {
+        View::Constant(address, _) => Some(*address),
+        View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => {
+            Some(u64::from(desc[4]) | u64::from(desc[5]) << 32)
+        }
+        _ => buffer_range(view).map(|range| range.0),
+    }
+}
+
+/// The GFX10 `V#` byte stride field (dword 1 bits `16..30`) of a buffer view:
+/// 0 for raw buffers, constant buffers, and acceleration structures;
+/// `StructureByteStride` for structured views; the format element size for
+/// typed buffer views.
+fn view_stride(view: &View) -> u32 {
+    let srv_stride = |words: &[u32; 10]| {
+        let mut desc = srv_desc(words);
+        desc.Format = DXGI_FORMAT(words[0] as i32);
+        if desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER {
+            return 0;
+        }
+        // SAFETY: ViewDimension checked to be BUFFER.
+        let buffer = unsafe { desc.Anonymous.Buffer };
+        if buffer.StructureByteStride > 0 {
+            buffer.StructureByteStride
+        } else if buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 {
+            0
+        } else {
+            crate::resource::element(words[0]).map_or(0, |(bytes, _)| bytes as u32)
+        }
+    };
+    let uav_stride = |words: &[u32; 10]| {
+        let desc = uav_desc(words);
+        if desc.ViewDimension != D3D12_UAV_DIMENSION_BUFFER {
+            return 0;
+        }
+        // SAFETY: ViewDimension checked to be BUFFER.
+        let buffer = unsafe { desc.Anonymous.Buffer };
+        if buffer.StructureByteStride > 0 {
+            buffer.StructureByteStride
+        } else if buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
+            0
+        } else {
+            crate::resource::element(words[0]).map_or(0, |(bytes, _)| bytes as u32)
+        }
+    };
+    match view {
+        View::Shader(_, Some(words)) => srv_stride(words),
+        View::Placed(false, resource, desc) if resource[0] == 1 => desc[..10]
+            .try_into()
+            .map_or(0, |words: &[u32; 10]| srv_stride(words)),
+        View::Unordered(_, _, Some(words)) => uav_stride(words),
+        View::Placed(true, resource, desc) if resource[0] == 1 => desc[..10]
+            .try_into()
+            .map_or(0, |words: &[u32; 10]| uav_stride(words)),
+        _ => 0,
+    }
+}
+
+/// The low two dwords of the GFX10 buffer descriptor (`V#`) a shader reads
+/// from a table view: dword 0 is `base_address[31:0]`, dword 1 holds
+/// `base_address[47:32]` in bits `0..16` and the byte stride in bits
+/// `16..30`.
+pub(crate) fn view_address_words(view: &View) -> Option<(u32, u32)> {
+    let address = view_address(view)?;
+    let stride = view_stride(view);
+    let lo = address as u32;
+    let hi = ((address >> 32) as u32 & 0xFFFF) | ((stride & 0x3FFF) << 16);
+    Some((lo, hi))
+}
+
 /// The title memory a buffer shader or unordered access view reads: its
 /// address and length.
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
@@ -10287,5 +10363,99 @@ void main() {
         assert_eq!((out[5], out[6]), (0, 20), "cleared slot reads 0");
         // SAFETY: a plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// `view_address` and `view_address_words` reconstruct the GFX10 `V#` low
+    /// two dwords (`base_address[31:0]`, and `base_address[47:32] | stride << 16`)
+    /// for constant buffers, ray-tracing acceleration structures, and raw,
+    /// structured, and typed buffer SRVs and UAVs.
+    #[test]
+    fn view_address_words_pack_address_and_stride_for_buffer_views() {
+        let base: u64 = 0x0000_2345_6789_0000;
+        // Constant buffer: full address, stride 0.
+        assert_eq!(
+            view_address(&View::Constant(base + 0x40, 256)),
+            Some(base + 0x40)
+        );
+        assert_eq!(
+            view_address_words(&View::Constant(base + 0x40, 256)),
+            Some((0x6789_0040, 0x0000_2345))
+        );
+
+        // Ray-tracing acceleration structure SRV: address in desc[4..6], stride 0.
+        let mut rtas = [0u32; 10];
+        rtas[1] = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+        let tlas_addr: u64 = 0x0000_3456_789A_BC00;
+        rtas[4] = tlas_addr as u32;
+        rtas[5] = (tlas_addr >> 32) as u32;
+        assert_eq!(
+            view_address_words(&View::Shader(0, Some(rtas))),
+            Some((0x789A_BC00, 0x0000_3456))
+        );
+
+        let mut buf_res = [0u32; 14];
+        buf_res[0] = 1; // D3D12_RESOURCE_DIMENSION_BUFFER
+        let placed = |uav: bool, fmt: u32, first: u32, count: u32, stride: u32, flags: u32| {
+            let mut desc = [0u32; 16];
+            desc[0] = fmt;
+            desc[1] = D3D12_SRV_DIMENSION_BUFFER.0 as u32; // same value (1) for UAV
+            if uav {
+                // UAV buffer layout: FirstElement (u64) at [2..4], NumElements at [4],
+                // StructureByteStride at [5], CounterOffset at [6..8], Flags at [8].
+                desc[2] = first;
+                desc[4] = count;
+                desc[5] = stride;
+                desc[8] = flags;
+            } else {
+                // SRV buffer layout: Shader4ComponentMapping at [2], FirstElement at [4..6],
+                // NumElements at [6], StructureByteStride at [7], Flags at [8].
+                desc[2] = 0x1688;
+                desc[4] = first;
+                desc[6] = count;
+                desc[7] = stride;
+                desc[8] = flags;
+            }
+            desc[10] = base as u32;
+            desc[11] = (base >> 32) as u32;
+            View::Placed(uav, buf_res, desc)
+        };
+
+        // Raw SRV at FirstElement = 4 (16 bytes): stride 0.
+        let raw_srv = placed(
+            false,
+            DXGI_FORMAT_R32_TYPELESS.0 as u32,
+            4,
+            16,
+            0,
+            D3D12_BUFFER_SRV_FLAG_RAW.0 as u32,
+        );
+        assert_eq!(
+            view_address_words(&raw_srv),
+            Some((0x6789_0010, 0x0000_2345))
+        );
+
+        // Structured SRV (stride 32) at FirstElement = 5 (160 bytes): stride 32 in bits 16..30.
+        let struct_srv = placed(false, DXGI_FORMAT_UNKNOWN.0 as u32, 5, 10, 32, 0);
+        assert_eq!(
+            view_address_words(&struct_srv),
+            Some((0x6789_00A0, 0x0000_2345 | (32 << 16)))
+        );
+
+        // Typed SRV (R32G32B32A32_FLOAT = 16 bytes/elem) at FirstElement = 3 (48 bytes).
+        let typed_srv = placed(false, DXGI_FORMAT_R32G32B32A32_FLOAT.0 as u32, 3, 8, 0, 0);
+        assert_eq!(
+            view_address_words(&typed_srv),
+            Some((0x6789_0030, 0x0000_2345 | (16 << 16)))
+        );
+
+        // Structured UAV (stride 24) at FirstElement = 2 (48 bytes).
+        let struct_uav = placed(true, DXGI_FORMAT_UNKNOWN.0 as u32, 2, 8, 24, 0);
+        assert_eq!(
+            view_address_words(&struct_uav),
+            Some((0x6789_0030, 0x0000_2345 | (24 << 16)))
+        );
+
+        // Sampler view has no buffer address.
+        assert_eq!(view_address_words(&View::Sampler([0; 13])), None);
     }
 }

@@ -664,3 +664,253 @@ fn a_heap_descriptor_read_as_data_needs_a_twin_load() {
         Some("a descriptor read only as data")
     );
 }
+
+/// Runs `cs` with user-data constants filled from `fill` (so tests can supply
+/// host-computed values such as `VIEW_ADDRESS_LO` / `VIEW_ADDRESS_HI`) over
+/// `views`, returning each unordered view's dwords. None without a device.
+fn run_with_user(
+    cs: &HostShader,
+    views: &[View],
+    fill: impl Fn(&super::UserData) -> u32,
+) -> Option<Vec<Vec<u32>>> {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let host = Host::test_device()?;
+    let mut user = vec![0u32; cs.user_data_dwords().max(1) as usize];
+    for u in &cs.user_data {
+        user[u.index as usize] = fill(u);
+    }
+    let (root, pso) = host.compute_pipeline(cs).expect("a pipeline");
+    Some(
+        host.dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(user))],
+                views,
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("a dispatch"),
+    )
+}
+
+/// A buffer descriptor in a descriptor table whose base address and stride
+/// (dwords 0 and 1) are read by ALU, both without any access through the
+/// descriptor and alongside a buffer load and record-count read: the shader
+/// asks the host for `VIEW_ADDRESS_LO` and `VIEW_ADDRESS_HI` and computes
+/// the exact address, stride, and record count on WARP. Reading dword 3
+/// (format) or reading the address of a heap buffer still stops.
+#[test]
+fn a_table_buffer_views_address_and_stride_come_from_host_user_data() {
+    // SOP2 helpers: s_add_u32 (0x00), s_and_b32 (0x0E), s_lshr_b32 (0x20).
+    let s_and_lit = |dst: u8, src: u8, lit: u32| -> [u32; 2] {
+        [
+            0x8700_0000 | u32::from(dst) << 16 | 0xFF << 8 | u32::from(src),
+            lit,
+        ]
+    };
+    let s_lshr_imm = |dst: u8, src: u8, by: u8| -> u32 {
+        0x9000_0000 | u32::from(dst) << 16 | u32::from(inline(by)) << 8 | u32::from(src)
+    };
+    let s_add_imm = |dst: u8, src: u8, k: u8| -> u32 {
+        0x8000_0000 | u32::from(dst) << 16 | u32::from(inline(k)) << 8 | u32::from(src)
+    };
+
+    // Case 1: unused table SRV at entry 0, shader reads dword 0 (+ 4),
+    // dword 1 & 0xFFFF (high address), and (dword 1 >> 16) & 0x3FFF (stride).
+    let mut unused = vec![s_mov(5, ZERO), s_mov(4, 0)];
+    unused.extend(smem(2, 8, 4, 0x20, NULL)); // s[8:11] = UAV at entry 8
+    unused.extend(smem(2, 12, 4, 0, NULL)); // s[12:15] = SRV at entry 0
+    unused.push(WAIT_SCALAR);
+    unused.push(s_add_imm(16, 12, 4)); // s16 = lo + 4
+    unused.extend(s_and_lit(17, 13, 0xFFFF)); // s17 = hi & 0xFFFF
+    unused.push(s_lshr_imm(18, 13, 16));
+    unused.extend(s_and_lit(18, 18, 0x3FFF)); // s18 = stride
+    unused.extend([
+        v_mov(1, 16),
+        v_mov(2, 17),
+        v_mov(3, 18),
+        v_mov(4, ZERO),
+        v_lshl(5, 4, 0),
+    ]);
+    unused.extend(mubuf(STORE_DWORDX4, 1, 5, 8, true, false));
+    unused.push(S_ENDPGM);
+    let p_unused = native(
+        &unused,
+        1,
+        vec![table(0)],
+        vec![entry(ResourceType::Srv, 0, 0, 4, 16), out_entry()],
+    );
+    let cs_unused = translate(&p_unused, Target::ANY).expect("unused table buffer address");
+    assert!(
+        cs_unused
+            .user_data
+            .iter()
+            .any(|u| u.root == super::VIEW_ADDRESS_LO && u.slot == 0 && u.dword == 0)
+    );
+    assert!(
+        cs_unused
+            .user_data
+            .iter()
+            .any(|u| u.root == super::VIEW_ADDRESS_HI && u.slot == 0 && u.dword == 0)
+    );
+
+    // Case 2: same table SRV at entry 0, ALSO read by a buffer load and for
+    // its record count (dword 2) alongside dwords 0 and 1.
+    let mut used = vec![s_mov(5, ZERO), s_mov(4, 0)];
+    used.extend(smem(2, 8, 4, 0x20, NULL));
+    used.extend(smem(2, 12, 4, 0, NULL));
+    used.push(WAIT_SCALAR);
+    used.extend(mubuf(LOAD_DWORD, 6, 0, 12, false, true)); // loads element[lane]
+    used.push(s_add_imm(16, 12, 4));
+    used.extend(s_and_lit(17, 13, 0xFFFF));
+    used.push(s_lshr_imm(18, 13, 16));
+    used.extend(s_and_lit(18, 18, 0x3FFF));
+    used.extend([
+        WAIT_VECTOR,
+        v_mov(1, 16),
+        v_mov(2, 17),
+        v_mov(3, 18),
+        v_mov(4, 14), // dword 2: record count
+        v_lshl(5, 4, 0),
+    ]);
+    used.extend(mubuf(STORE_DWORDX4, 1, 5, 8, true, false));
+    used.push(S_ENDPGM);
+    let p_used = native(
+        &used,
+        1,
+        vec![table(0)],
+        vec![entry(ResourceType::Srv, 0, 0, 4, 16), out_entry()],
+    );
+    let _raw = RawStructured::set(false);
+    let cs_used = translate(&p_used, Target::ANY).expect("used table buffer address + count");
+
+    let fake_addr: u64 = 0x0000_1234_5678_9AB0;
+    let fake_stride: u32 = 16;
+    let fake_lo = fake_addr as u32;
+    let fake_hi = ((fake_addr >> 32) as u32 & 0xFFFF) | (fake_stride << 16);
+    let fill = |u: &super::UserData| {
+        if u.root == super::VIEW_ADDRESS_LO {
+            fake_lo
+        } else if u.root == super::VIEW_ADDRESS_HI {
+            fake_hi
+        } else {
+            0
+        }
+    };
+    let data: Vec<u32> = (0..20).collect(); // 5 elements of 16 bytes
+    let views = [
+        View::Buffer {
+            data: &data,
+            stride: Stride::Structured(16),
+        },
+        View::RawUav(4 * LANES),
+    ];
+    if let Some(out) = run_with_user(&cs_unused, &views, fill) {
+        let want: Vec<u32> = (0..LANES)
+            .flat_map(|_| [fake_lo + 4, 0x1234, fake_stride, 0])
+            .collect();
+        assert_eq!(out[0], want, "unused table buffer address/stride");
+    }
+    if let Some(out) = run_with_user(&cs_used, &views, fill) {
+        let want: Vec<u32> = (0..LANES)
+            .flat_map(|_| [fake_lo + 4, 0x1234, fake_stride, 5])
+            .collect();
+        assert_eq!(out[0], want, "used table buffer address/stride/count");
+    }
+
+    // Dword 3 (format) of a table buffer still refuses.
+    let mut format = vec![s_mov(5, ZERO), s_mov(4, 0)];
+    format.extend(smem(2, 8, 4, 0x20, NULL));
+    format.extend(smem(2, 12, 4, 0, NULL));
+    format.push(WAIT_SCALAR);
+    format.push(s_add_imm(16, 15, 1)); // s15 = dword 3 (format)
+    format.extend([v_mov(1, 16), v_lshl(5, 2, 0)]);
+    format.extend(mubuf(STORE_DWORD, 1, 5, 8, true, false));
+    format.push(S_ENDPGM);
+    let p_format = native(
+        &format,
+        1,
+        vec![table(0)],
+        vec![entry(ResourceType::Srv, 0, 0, 4, 16), out_entry()],
+    );
+    assert_eq!(
+        refusal(&p_format, Target::ANY),
+        Some("a descriptor's address or format read as data")
+    );
+
+    // A heap buffer descriptor's address (no static table entry) still refuses.
+    let mut heap_addr = vec![
+        s_mov(5, ZERO),
+        s_mov(4, 0),
+        s_mov(3, ZERO),
+        s_mov(2, 1),
+        s_mov(20, inline(32)),
+    ];
+    heap_addr.extend(smem(2, 8, 4, 0, NULL));
+    heap_addr.extend(smem(2, 12, 2, 0, 20));
+    heap_addr.push(WAIT_SCALAR);
+    heap_addr.push(s_add_imm(16, 12, 4));
+    heap_addr.extend([v_mov(1, 16), v_lshl(5, 2, 0)]);
+    heap_addr.extend(mubuf(STORE_DWORD, 1, 5, 8, true, false));
+    heap_addr.push(S_ENDPGM);
+    let p_heap = native(
+        &heap_addr,
+        2,
+        vec![table(0), heap(1)],
+        vec![entry(ResourceType::Uav, 0, 0, 4, 0)],
+    );
+    assert_eq!(
+        refusal(&p_heap, Target::ANY),
+        Some("a descriptor read only as data")
+    );
+}
+
+/// A constant buffer's descriptor dword copied into an M0-indexed VGPR array
+/// element past every M0 value (`unused_element`) translates and validates;
+/// when M0 can reach that element, it stays refused as CBV data.
+#[test]
+fn a_cbv_descriptor_dword_in_an_unused_m0_array_element_translates() {
+    const M0: u8 = 124;
+    // v_movrels_b32 v1, v5 (VOP1 op 0x43, vdst=1, src0=vgpr(5)=261).
+    let v_movrels_v1_v5: u32 = 0x7E00_0000 | (1 << 17) | (0x43 << 9) | (256 + 5);
+    let build = |m0_val: u8| -> NativeProgram {
+        let mut w = vec![s_mov(5, ZERO), s_mov(4, 0)];
+        w.extend(smem(2, 8, 4, 0, NULL)); // s[8:11] = CBV at entry 0
+        w.extend(smem(2, 12, 4, 0x20, NULL)); // s[12:15] = UAV at entry 8
+        w.push(WAIT_SCALAR);
+        w.extend(smem(8, 16, 8, 0, NULL)); // s_buffer_load_dword s16, s[8:11], 0
+        w.push(WAIT_SCALAR);
+        // Array v5..v6: v5 = s16 (data), v6 = s8 (CBV descriptor dword 0).
+        w.extend([
+            v_mov(5, 16),
+            v_mov(6, 8),
+            s_mov(M0, inline(m0_val)),
+            v_movrels_v1_v5,
+            v_lshl(2, 2, 0),
+        ]);
+        w.extend(mubuf(STORE_DWORD, 1, 2, 12, true, false));
+        w.push(S_ENDPGM);
+        native(
+            &w,
+            1,
+            vec![table(0)],
+            vec![entry(ResourceType::Cbv, 0, 0, 4, 0), out_entry()],
+        )
+    };
+    // M0 = 0 < 1 (element v6 is unreachable): translates and validates.
+    let cs = translate(&build(0), Target::ANY).expect("unused CBV M0 element translates");
+    let mut cb = vec![0u32; 64];
+    cb[0] = 123;
+    if let Some(out) = run(&cs, &[View::Cbv(&cb), View::RawUav(LANES)], &[], &[]) {
+        assert_eq!(out[0], vec![123; LANES as usize]);
+    }
+    // M0 = 1 reaches element v6 (CBV descriptor dword 0): stays refused.
+    assert_eq!(
+        refusal(&build(1), Target::ANY),
+        Some("a constant buffer's descriptor read as data")
+    );
+}

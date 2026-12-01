@@ -437,7 +437,8 @@ impl<'a> Lower<'a> {
                     // `v_movrels_b32` that may read it has M0 proven below
                     // it (`unused_element`, `Spans`).
                     Err(why)
-                        if why == super::smem::DESCRIPTOR_WORD && self.unused_element(inst) =>
+                        if matches!(why, super::smem::DESCRIPTOR_WORD | super::smem::CBV_DATA)
+                            && self.unused_element(inst) =>
                     {
                         self.s.m.i32(0)
                     }
@@ -1231,7 +1232,7 @@ impl<'a> Lower<'a> {
     // where its lowering does (`guard`, `keeps_old`); the copy is checked
     // where it fails, not for every copy of the program; M0 is bounded at
     // each indexed read instead of assumed never to name the element.
-    fn unused_element(&self, inst: &Inst) -> bool {
+    pub(super) fn unused_element(&self, inst: &Inst) -> bool {
         let p = self.x.p;
         let Fields::Valu(f) = &inst.fields else {
             return false;
@@ -1378,7 +1379,7 @@ impl<'a> Lower<'a> {
 /// Whether a VALU instruction named `name` computes its result with the old
 /// value of the VGPR it writes, beyond keeping it where it does not write
 /// (an accumulator, a lane write, an interpolation's second step).
-fn computes_with_old(name: &str) -> bool {
+pub(super) fn computes_with_old(name: &str) -> bool {
     name.contains("mac")
         || name.starts_with("v_dot")
         || name.contains("qsad")

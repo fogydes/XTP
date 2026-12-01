@@ -14,10 +14,15 @@ use crate::native::{ResourceType, RootType, UsedResource};
 use crate::resource::{Address, CODE, Role, Site, Source};
 
 /// What a descriptor dword with no host value (an address, a format,
-/// tiling) holds as data: [`Lower::descriptor_data`] rebuilds only sizes.
+/// tiling) holds as data: [`Lower::descriptor_data`] rebuilds only sizes
+/// and, for table buffer views, the title address.
 pub(super) const DESCRIPTOR_WORD: Why = "a descriptor's address or format read as data";
 
 pub(super) const ONLY_DATA: Why = "a descriptor read only as data";
+
+/// What a constant buffer's descriptor dwords hold when read as data
+/// (no D3D12 query gives a constant buffer's size).
+pub(super) const CBV_DATA: Why = "a constant buffer's descriptor read as data";
 
 /// What [`Lower::unused_descriptor`] finds a descriptor load to be.
 enum Unused<'a> {
@@ -464,7 +469,13 @@ impl<'a> Lower<'a> {
                     }
                     Fields::Buffer { format, idxen, .. } => {
                         if used.is_some_and(|u| u.kind == ResourceType::Cbv) {
-                            return Err("a constant buffer's descriptor read as data");
+                            if self.reused_after_access(site, &dwords) {
+                                for v in dwords.into_iter().flatten() {
+                                    self.vals.insert(v, Val::Missing(OTHER));
+                                }
+                                return Ok(());
+                            }
+                            return Err(CBV_DATA);
                         }
                         if un.starts_with("buffer_load_format")
                             || un.starts_with("buffer_store_format")
@@ -501,7 +512,7 @@ impl<'a> Lower<'a> {
                                 }
                                 return Ok(());
                             }
-                            Some(_) => return Err("a constant buffer's descriptor read as data"),
+                            Some(_) => return Err(CBV_DATA),
                             None => self.slot_raw_kind(&src),
                         };
                         let table = self.raw_through_table(&src);
@@ -512,35 +523,66 @@ impl<'a> Lower<'a> {
                 let uav = uav || props.0 & 0x1000 != 0;
                 (first, src, props, image, uav, per, table)
             }
-            None => match self.unused_descriptor(site, count, &dwords)? {
-                Unused::Dead => {
-                    for v in dwords.into_iter().flatten() {
-                        self.vals.insert(v, Val::Missing(OTHER));
+            None => {
+                // A table buffer view whose title address (dwords 0-1) the
+                // code reads without also needing its record count: supplied
+                // by the host as user data (`VIEW_ADDRESS_LO/HI`).
+                let wants_address = count <= 4
+                    && (0..count.min(2) as usize)
+                        .any(|k| dwords[k].is_some_and(|v| self.reads_address(v, 6)));
+                let wants_count = dwords
+                    .get(2)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|v| self.data_reads.contains(&v));
+                if wants_address
+                    && !wants_count
+                    && let Some((lo, hi)) = self.view_address(site)
+                {
+                    for k in 0..count {
+                        let reg = Reg::S(code + k as u8);
+                        match k {
+                            0 => self.write(inst, reg, lo, None),
+                            1 => self.write(inst, reg, hi, None),
+                            _ => {
+                                if let Some(v) = inst.write(reg) {
+                                    self.vals.insert(v, Val::Missing(OTHER));
+                                }
+                            }
+                        }
                     }
                     return Ok(());
                 }
-                Unused::Image { uav } => {
-                    let src = Source::Loaded {
-                        load: site,
-                        first: 0,
-                    };
-                    let u = if uav { 0x1000 } else { 0 };
-                    (0, src, (2 | u, 0x409), Some(2), uav, None, false)
+                match self.unused_descriptor(site, count, &dwords)? {
+                    Unused::Dead => {
+                        for v in dwords.into_iter().flatten() {
+                            self.vals.insert(v, Val::Missing(OTHER));
+                        }
+                        return Ok(());
+                    }
+                    Unused::Image { uav } => {
+                        let src = Source::Loaded {
+                            load: site,
+                            first: 0,
+                        };
+                        let u = if uav { 0x1000 } else { 0 };
+                        (0, src, (2 | u, 0x409), Some(2), uav, None, false)
+                    }
+                    Unused::Buffer { used } => {
+                        let src = Source::Loaded {
+                            load: site,
+                            first: 0,
+                        };
+                        let uav = used.kind == ResourceType::Uav;
+                        let u = if uav { 0x1000 } else { 0 };
+                        let ((props, per), table) = (
+                            Self::record_count_view(Some(used), 11 | u),
+                            self.raw_through_table(&src),
+                        );
+                        (0, src, props, None, uav, per, table)
+                    }
                 }
-                Unused::Buffer { used } => {
-                    let src = Source::Loaded {
-                        load: site,
-                        first: 0,
-                    };
-                    let uav = used.kind == ResourceType::Uav;
-                    let u = if uav { 0x1000 } else { 0 };
-                    let ((props, per), table) = (
-                        Self::record_count_view(Some(used), 11 | u),
-                        self.raw_through_table(&src),
-                    );
-                    (0, src, props, None, uav, per, table)
-                }
-            },
+            }
         };
         // A heap index per lane where the load's offset is a waterfall
         // loop's first-lane read (each lane's own value) or the load is
@@ -624,7 +666,20 @@ impl<'a> Lower<'a> {
             let d3 = l.s.m.bin(c, Bin::Or, base, last);
             Ok(vec![d1, d2, d3, depth])
         })?;
-        let words: Vec<(u32, V)> = rels.iter().copied().zip(xs).collect();
+        let mut words: Vec<(u32, V)> = rels.iter().copied().zip(xs).collect();
+        if image.is_none()
+            && first == 0
+            && (0..2usize).any(|k| {
+                dwords
+                    .get(k)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|v| self.reads_address(v, 6))
+            })
+            && let Some((lo, hi)) = self.view_address(site)
+        {
+            words.extend([(0, lo), (1, hi)]);
+        }
         for k in 0..count {
             let rel = k.wrapping_sub(u32::from(first));
             match words.iter().find(|w| w.0 == rel) {
@@ -773,14 +828,144 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// Two scalar loads of the same dwords: same opcode and immediate
-    /// offset, base read from the same values, and the same or an
-    /// equivalent register offset.
+    /// The title GPU address (low 32 bits, high 32 bits) of the buffer view
+    /// whose descriptor the scalar load at `site` reads from the start of a
+    /// table entry (`VIEW_ADDRESS_LO`, `VIEW_ADDRESS_HI`); none for anything
+    /// else. Ported from a VIctory fork (`victory-shader/src/emit/lower.rs::view_address`).
+    fn view_address(&mut self, site: Site) -> Option<(V, V)> {
+        use crate::emit::{VIEW_ADDRESS_HI, VIEW_ADDRESS_LO};
+        let a = self.scalar.get(&site).copied()?;
+        let rp = *self.x.native.layout.get(a.param)?;
+        if rp.root != RootType::Table || a.dynamic.is_some() || !a.offset.is_multiple_of(32) {
+            return None;
+        }
+        let dword = a.offset / 4;
+        let used = self
+            .x
+            .native
+            .used
+            .iter()
+            .filter(|u| {
+                u.root == RootType::Table
+                    && u.user_data == rp.user_data
+                    && u.table_offset_dwords <= dword
+            })
+            .max_by_key(|u| u.table_offset_dwords)?;
+        if used.dwords != 4 || !matches!(used.kind, ResourceType::Srv | ResourceType::Uav) {
+            return None;
+        }
+        let lo = self.host_word(VIEW_ADDRESS_LO, rp.slot, dword);
+        let hi = self.host_word(VIEW_ADDRESS_HI, rp.slot, dword);
+        Some((lo, hi))
+    }
+
+    /// Whether some instruction computes with, compares, stores or exports
+    /// `v` outside a proven waterfall loop or an unused M0-indexed array
+    /// element (following at most `depth` plain moves or joins of descriptor
+    /// dwords only). Adapted from a VIctory fork (`computed_with`).
+    fn reads_address(&self, v: Value, depth: u32) -> bool {
+        for (b, block) in self.x.p.blocks.iter().enumerate() {
+            for phi in &block.phis {
+                if depth > 0
+                    && phi.args.contains(&v)
+                    && phi.args.iter().all(|&a| a == v || self.descriptor_dword(a))
+                    && self.reads_address(phi.value, depth - 1)
+                {
+                    return true;
+                }
+            }
+            for (i, inst) in block.insts.iter().enumerate() {
+                if !inst.reads.iter().any(|r| r.1 == v) {
+                    continue;
+                }
+                if self.x.res.waterfall.compares.contains(&(b, i)) {
+                    continue;
+                }
+                let name = inst.name();
+                if name == "v_mov_b32" && self.unused_element(inst) {
+                    continue;
+                }
+                let moves = match &inst.fields {
+                    Fields::Valu(alu) if name == "v_mov_b32" => {
+                        alu.abs == 0
+                            && alu.neg == 0
+                            && !alu.clamp
+                            && alu.omod == 0
+                            && alu.sdwa.is_none()
+                            && alu.dpp.is_none()
+                    }
+                    _ => matches!(
+                        name,
+                        "s_mov_b32"
+                            | "s_mov_b64"
+                            | "v_readfirstlane_b32"
+                            | "v_readlane_b32"
+                            | "v_writelane_b32"
+                            | "v_cndmask_b32"
+                    ),
+                };
+                match &inst.fields {
+                    Fields::Sop { .. } | Fields::Valu(_) if moves => {
+                        let sources = super::uniform::source_regs(inst);
+                        if !inst.reads.iter().any(|&(r, w)| w == v && sources.has(r)) {
+                            continue;
+                        }
+                        if depth > 0
+                            && inst
+                                .writes
+                                .iter()
+                                .any(|w| self.reads_address(w.1, depth - 1))
+                        {
+                            return true;
+                        }
+                    }
+                    Fields::Sop { .. } | Fields::Valu(_) => {
+                        let sources = super::uniform::source_regs(inst);
+                        let old_used = super::valu::computes_with_old(name);
+                        if inst.reads.iter().any(|&(r, w)| {
+                            w == v && (sources.has(r) || (old_used && matches!(r, Reg::V(_))))
+                        }) {
+                            return true;
+                        }
+                    }
+                    Fields::Exp { .. } => return true,
+                    Fields::Buffer { .. }
+                    | Fields::Image { .. }
+                    | Fields::Ds { .. }
+                    | Fields::Flat { .. } => {
+                        let sources = super::uniform::source_regs(inst);
+                        if inst.reads.iter().any(|&(r, w)| {
+                            w == v
+                                && sources.has(r)
+                                && !super::smem_data::descriptor_operand(inst, r)
+                        }) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    /// Two scalar loads of the same dwords: same opcode and either the same
+    /// traced address or the same immediate offset, base values, and register
+    /// offset.
     fn twin_loads(&self, a: Site, b: Site) -> bool {
         let (ia, ib): (&Inst, &Inst) = (
             &self.x.p.blocks[a.0].insts[a.1],
             &self.x.p.blocks[b.0].insts[b.1],
         );
+        if ia.name() != ib.name() {
+            return false;
+        }
+        if self.same_address(
+            &Source::Loaded { load: a, first: 0 },
+            &Source::Loaded { load: b, first: 0 },
+        ) {
+            return true;
+        }
         let (
             Fields::Smem {
                 base: Operand::Scalar { code: ba, .. },
@@ -814,7 +999,7 @@ impl<'a> Lower<'a> {
             }
             _ => false,
         };
-        ia.name() == ib.name() && oa == ob && same_base && same_soffset
+        oa == ob && same_base && same_soffset
     }
 
     /// The raw view kind of a slot no entry describes, read by a scalar

@@ -1577,6 +1577,17 @@ impl State {
             (Some(Root::Constants(c)), RootType::Constants) => {
                 c.get(dword as usize).copied().unwrap_or(0)
             }
+            (_, r)
+                if r == xtp_shader::emit::VIEW_ADDRESS_LO
+                    || r == xtp_shader::emit::VIEW_ADDRESS_HI =>
+            {
+                let (lo, hi) = self.view_address_words(compute, slot, dword);
+                if r == xtp_shader::emit::VIEW_ADDRESS_LO {
+                    lo
+                } else {
+                    hi
+                }
+            }
             _ => {
                 once!(
                     slot,
@@ -1585,6 +1596,19 @@ impl State {
                 );
                 0
             }
+        }
+    }
+
+    /// The GFX10 `V#` low two dwords (`base_address[31:0]`, and
+    /// `base_address[47:32] | stride << 16`) for the view at dword `dword` of
+    /// the descriptor table in root slot `slot`, or `(0, 0)` when absent.
+    /// Adapted from a VIctory fork (`victory-gpu/src/draw.rs::view_address`).
+    fn view_address_words(&self, compute: bool, slot: u8, dword: u32) -> (u32, u32) {
+        match self.roots_ref(compute).get(usize::from(slot)) {
+            Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4)
+                .and_then(|view| crate::descriptor::host::view_address_words(&view))
+                .unwrap_or((0, 0)),
+            _ => (0, 0),
         }
     }
 
