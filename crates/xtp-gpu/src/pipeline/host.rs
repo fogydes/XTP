@@ -1905,7 +1905,6 @@ mod tests {
         }
     }
 
-    /// A wave64 mesh pipeline is refused before any of its shaders is
     /// Pipelines of one layout share a root signature: two asks of the
     /// same description give the same object, a different one its own.
     #[test]
@@ -1924,6 +1923,7 @@ mod tests {
         assert_ne!(graphics.0.as_raw(), first.0.as_raw(), "its own");
     }
 
+    /// A wave64 mesh pipeline is refused before any of its shaders is
     /// translated only with `XTP_WAVE64_MESH=refuse` (or a target with
     /// 64-lane waves forced on a host without them): by default the
     /// translator decides, so on a host without 64-lane waves (WARP,
