@@ -2100,7 +2100,7 @@ fn trim_due(now: u64, next: u64) -> bool {
 /// Idle lifetime (in milliseconds) after which a read-only placed texture view
 /// not looked up recently is dropped under host memory pressure.
 /// Configurable with `XTP_PLACED_VIEW_IDLE_SECS` (`0` disables idle eviction;
-/// default `30` seconds).
+/// default `0` to avoid re-upload churn).
 #[cfg(windows)]
 fn placed_view_idle_ms() -> u64 {
     static IDLE_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -2108,7 +2108,7 @@ fn placed_view_idle_ms() -> u64 {
         std::env::var("XTP_PLACED_VIEW_IDLE_SECS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(30)
+            .unwrap_or(0)
             .saturating_mul(1000)
     })
 }

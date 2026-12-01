@@ -1300,9 +1300,10 @@ impl Inner {
             && Self::free(s, class) < self.config.reserve[class.index()]
     }
 
-    /// `len` bytes of a heap of `class`: the tightest fit in a resident
-    /// heap, else in one still becoming resident. The thread is woken if
-    /// the reserve runs short.
+    /// `len` bytes of a heap of `class`: the fullest resident heap with room
+    /// (least free bytes, then tightest fit), else one still becoming resident,
+    /// so textures gather and emptier heaps can drain and be released. The
+    /// thread is woken if the reserve runs short.
     fn take(
         &self,
         class: Class,
@@ -1310,15 +1311,11 @@ impl Inner {
     ) -> Option<(ID3D12Heap, u64, u64, Arc<Residency>, Instant)> {
         let mut s = self.lock();
         let heaps = &mut s.classes[class.index()];
-        let (_, _, at) = heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                h.ranges
-                    .fit(len)
-                    .map(|fit| (!h.residency.is_ready(), fit, i))
-            })
-            .min()?;
+        let at = pick_heap(
+            heaps
+                .iter()
+                .map(|h| (h.residency.is_ready(), h.ranges.free(), h.ranges.fit(len))),
+        )?;
         let h = &mut heaps[at];
         let offset = h.ranges.take(len)?;
         h.textures += 1;
@@ -1472,32 +1469,29 @@ impl Inner {
     }
 
     /// `len` bytes (whole tiles) of a resident heap of the 64 KiB class for
-    /// a unit of a reserved texture: a range of the tightest fit, else
-    /// pieces of the heap with the most free bytes (in the order taken);
-    /// with the heap and its id. The thread is woken if the reserve runs
-    /// short, or if none has room.
+    /// a unit of a reserved texture: a contiguous range from the fullest
+    /// resident heap with room (then tightest fit), else pieces of the fullest
+    /// resident heap with at least `len` free bytes (so emptier heaps can
+    /// drain and be released); with the heap and its id. The thread is woken
+    /// if the reserve runs short, or if none has room.
     fn take_tiles(&self, len: u64) -> Option<Taken> {
         let mut s = self.lock();
         let class = Class::Normal;
         let heaps = &mut s.classes[class.index()];
         let resident = |h: &Heap| h.residency.is_ready();
-        let whole = heaps
-            .iter()
-            .enumerate()
-            .filter(|(_, h)| resident(h))
-            .filter_map(|(i, h)| h.ranges.fit(len).map(|fit| (fit, i)))
-            .min();
+        let whole = pick_heap(heaps.iter().map(|h| {
+            (
+                resident(h),
+                h.ranges.free(),
+                resident(h).then(|| h.ranges.fit(len)).flatten(),
+            )
+        }));
         let taken = match whole {
-            Some((_, i)) => {
+            Some(i) => {
                 let h = &mut heaps[i];
                 h.ranges.take(len).map(|at| (i, vec![(at, len)]))
             }
-            None => heaps
-                .iter()
-                .enumerate()
-                .filter(|(_, h)| resident(h) && h.ranges.free() >= len)
-                .max_by_key(|(_, h)| h.ranges.free())
-                .map(|(i, _)| i)
+            None => pick_scattered_heap(heaps.iter().map(|h| (resident(h), h.ranges.free())), len)
                 .and_then(|i| scattered(&mut heaps[i].ranges, len).map(|r| (i, r))),
         };
         let wake = (taken.is_none() || self.short(&s, class))
@@ -1920,6 +1914,34 @@ fn scattered(ranges: &mut Ranges, len: u64) -> Option<Vec<(u64, u64)>> {
         return None;
     }
     Some(taken)
+}
+
+/// Picks the heap index for a contiguous placement from `(resident, free, fit)`
+/// candidates: prefers resident heaps first, then the fullest heap (least
+/// `free` bytes) so emptier heaps can drain and be released, then tightest
+/// `fit`, then heap order.
+fn pick_heap(candidates: impl IntoIterator<Item = (bool, u64, Option<u64>)>) -> Option<usize> {
+    candidates
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, (resident, free, fit))| fit.map(|fit| (!resident, free, fit, i)))
+        .min()
+        .map(|(_, _, _, i)| i)
+}
+
+/// Picks the resident heap index for a scattered tile allocation of `len`
+/// bytes: prefers the fullest resident heap with `free >= len` (least `free`
+/// bytes), then heap order, leaving emptier heaps to drain and be released.
+fn pick_scattered_heap(
+    candidates: impl IntoIterator<Item = (bool, u64)>,
+    len: u64,
+) -> Option<usize> {
+    candidates
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (resident, free))| *resident && *free >= len)
+        .min_by_key(|(i, (_, free))| (*free, *i))
+        .map(|(i, _)| i)
 }
 
 #[cfg(test)]
@@ -2862,5 +2884,53 @@ pub(crate) mod tests {
         assert!(pool.stats().heaps >= 2);
         drop(overflow);
         drop(kept);
+    }
+
+    #[test]
+    fn pick_heap_prefers_fullest_resident_heap_with_room() {
+        // Heap 0: nearly empty (200 MiB free), tight fit (4 MiB).
+        // Heap 1: nearly full (20 MiB free), looser fit (16 MiB).
+        // Heap 2: empty (256 MiB free), fits (256 MiB).
+        assert_eq!(
+            pick_heap([
+                (true, 200 << 20, Some(4 << 20)),
+                (true, 20 << 20, Some(16 << 20)),
+                (true, 256 << 20, Some(256 << 20)),
+            ]),
+            Some(1)
+        );
+        // Resident heap wins over a fuller non-resident heap.
+        assert_eq!(
+            pick_heap([
+                (false, 10 << 20, Some(4 << 20)),
+                (true, 200 << 20, Some(4 << 20)),
+            ]),
+            Some(1)
+        );
+        // Equally full resident heaps tie-break by tightest fit, then order.
+        assert_eq!(
+            pick_heap([
+                (true, 64 << 20, Some(32 << 20)),
+                (true, 64 << 20, Some(8 << 20)),
+            ]),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn pick_scattered_heap_prefers_fullest_resident_heap() {
+        let len = 8 << 20;
+        assert_eq!(
+            pick_scattered_heap(
+                [
+                    (true, 200 << 20),
+                    (true, 16 << 20),
+                    (true, 4 << 20),  // too small
+                    (false, 8 << 20), // not resident
+                ],
+                len
+            ),
+            Some(1)
+        );
     }
 }
