@@ -19,9 +19,20 @@
 //! The reserve thread keeps at least [`RESERVE`] bytes free in each pool
 //! (bounded by the remaining payload budget for VRAM copies),
 //! makes a heap when a thread waits for room, and releases empty heaps
-//! past one heap's worth of spare room. A buffer larger than a heap gets a
+//! past one heap's worth of spare room; while the host is short of memory
+//! (its RAM, `host::pressure::ram_short`, or the shared segment) an empty
+//! heap within that slack goes too once it has idled [`SPARE_IDLE`], the
+//! reserve itself always kept. A buffer larger than a heap gets a
 //! heap of its own, made on the asking thread. `XTP_BUFFER_POOL=0` brings
 //! back the committed buffers.
+//!
+//! On a card with GPU upload heaps (the CPU writes the card's memory
+//! through its resizable BAR), the upload pool's heaps are made there
+//! ([`gpu_upload`]): staging, list scratch and uploads stop holding system
+//! memory pinned while resident, and shaders read them without going
+//! through PCIe. The CPU only writes them, write-combined as in upload
+//! heaps. `XTP_GPU_UPLOAD=0` keeps them in system memory; a heap the
+//! driver refuses there brings the pool back to system memory.
 //!
 //! The card's own memory has a pool too ([`Kind::Card`]), for the copies of
 //! big title buffers that live there ([`crate::shadow::cards`]). It is
@@ -29,7 +40,7 @@
 //! memory on the card.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -63,6 +74,40 @@ const HEAP: u64 = 256 << 20;
 const HEAP: u64 = 4 << 20;
 /// Free bytes the reserve thread keeps in each pool.
 const RESERVE: u64 = HEAP / 2;
+/// How long an empty heap beyond the reserve stays while the host is short
+/// of memory ([`Weigh::lean`]): past it the heap's slack goes back to the
+/// OS. System and upload heaps are pinned in RAM while resident, and a
+/// pool kept up to a heap and a half free whatever the host's paging.
+const SPARE_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+/// How often the reserve thread looks at its heaps without being woken
+/// (the host's memory changes without telling it).
+const SPARE_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What the reserve thread weighs to release an empty heap: the pool's
+/// free bytes, its reserve, the slack kept beyond it, and whether the host
+/// is short of memory now.
+#[derive(Clone, Copy)]
+struct Weigh {
+    spare: u64,
+    target: u64,
+    slack: u64,
+    lean: bool,
+    now: std::time::Instant,
+}
+
+impl Weigh {
+    /// Whether an empty heap of `size` bytes, empty since `since`, goes:
+    /// past the reserve and the slack; or, short of memory, past the
+    /// reserve alone once it has been empty [`SPARE_IDLE`] (one a burst
+    /// of demand empties and fills again stays).
+    fn releases(&self, size: u64, since: Option<std::time::Instant>) -> bool {
+        let left = self.spare.saturating_sub(size);
+        left >= self.target + self.slack
+            || (self.lean
+                && left >= self.target
+                && since.is_some_and(|t| self.now.saturating_duration_since(t) >= SPARE_IDLE))
+    }
+}
 
 /// Free ranges of a heap: best fit, merged when given back.
 #[derive(Default)]
@@ -174,6 +219,8 @@ struct Heap {
     /// bytes; a new heap is zeroed).
     used: Vec<bool>,
     rt_reservation: Option<RtReservation>,
+    /// Since when no buffer has been in it (`None`: one is).
+    empty_since: Option<std::time::Instant>,
 }
 
 #[derive(Default)]
@@ -197,15 +244,16 @@ impl State {
         self.heaps.iter().map(|h| h.size).sum()
     }
 
-    /// Takes `len` bytes from the heap whose best fit is smallest: the
-    /// heap, its id, the offset, and the units that may hold old bytes.
+    /// Takes `len` bytes from the heap [`pick`] picks: the heap, its id,
+    /// the offset, and the units that may hold old bytes.
     fn take(&mut self, len: u64) -> Option<Room> {
-        let heap = self
-            .heaps
-            .iter_mut()
-            .filter(|h| h.free.largest() >= len)
-            .min_by_key(|h| h.free.largest())?;
+        let i = pick(
+            self.heaps.iter().map(|h| (h.free.free, h.free.largest())),
+            len,
+        )?;
+        let heap = &mut self.heaps[i];
         let offset = heap.free.take(len)?;
+        heap.empty_since = None;
         let mut dirty: Vec<(u64, u64)> = Vec::new();
         for unit in offset / ALIGN..(offset + len) / ALIGN {
             if std::mem::replace(&mut heap.used[unit as usize], true) {
@@ -229,6 +277,7 @@ impl State {
         self.next_id += 1;
         self.heaps.push(Heap {
             rt_reservation: None,
+            empty_since: Some(std::time::Instant::now()),
             id,
             heap,
             size,
@@ -237,6 +286,21 @@ impl State {
         });
         id
     }
+}
+
+/// Which of the heaps, given as their free bytes and their largest free
+/// range, takes `len` bytes: of those with room, the fullest, then the one
+/// whose largest range fits best. Buffers gather in the fullest heaps and
+/// the emptiest ones drain, so that the reserve thread can give them back:
+/// it gives back only empty heaps. Picking by best fit alone, a world
+/// session's upload pool held 7 heaps (1,792 MiB of system memory, pinned
+/// while resident) for 364 MiB of buffers, on a host short of RAM.
+fn pick(heaps: impl Iterator<Item = (u64, u64)>, len: u64) -> Option<usize> {
+    heaps
+        .enumerate()
+        .filter(|&(_, (_, largest))| largest >= len)
+        .min_by_key(|&(i, (free, largest))| (free, largest, i))
+        .map(|(i, _)| i)
 }
 
 /// Room taken for a buffer: its heap, the heap's id, the offset, and the
@@ -257,6 +321,12 @@ pub(crate) struct Pool {
     changed: Condvar,
     /// Microseconds title threads waited for room, and how many times.
     waited: [AtomicU64; 2],
+    /// Empty heaps released within the slack while the host was short of
+    /// memory ([`Weigh::lean`]), since the start.
+    lean_released: AtomicU64,
+    /// The upload pool's heaps are made in the card's memory
+    /// ([`gpu_upload`]); false once the driver refused one there.
+    on_card: AtomicBool,
 }
 
 // SAFETY: D3D12 devices and heaps are free-threaded.
@@ -270,6 +340,63 @@ static POOLS: OnceLock<[Pool; 2]> = OnceLock::new();
 /// The pool of the card's memory, started with the others when copies of
 /// big title buffers go to the card ([`crate::shadow::cards`]).
 static CARDS: OnceLock<Pool> = OnceLock::new();
+
+/// Whether the upload pool's heaps go to the card's memory: with
+/// `setting` (`XTP_GPU_UPLOAD`) not `0`, on a device with GPU upload heaps
+/// (`supported`) whose memory is not the host's (`uma`: there it would
+/// gain nothing).
+fn gpu_upload_for(setting: Option<&str>, supported: bool, uma: bool) -> bool {
+    setting.is_none_or(|v| v.trim() != "0") && supported && !uma
+}
+
+/// Whether `device` has GPU upload heaps (the resizable BAR on, with a
+/// driver and runtime that offer them), and whether it is UMA.
+fn gpu_upload_caps(device: &ID3D12Device) -> (bool, bool) {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+    // SAFETY: the query writes the structure of the given size.
+    let supported = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS16,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    }
+    .is_ok()
+        && options.GPUUploadHeapSupported.as_bool();
+    let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+    // SAFETY: as above (node 0).
+    let uma = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_ARCHITECTURE,
+            (&raw mut architecture).cast(),
+            size_of_val(&architecture) as u32,
+        )
+    }
+    .is_ok()
+        && architecture.UMA.as_bool();
+    (supported, uma)
+}
+
+/// Whether the upload pool of `device` makes its heaps in the card's
+/// memory ([`gpu_upload_for`]), said once in the log.
+fn gpu_upload(device: &ID3D12Device) -> bool {
+    let setting = std::env::var("XTP_GPU_UPLOAD").ok();
+    let (supported, uma) = gpu_upload_caps(device);
+    let on = gpu_upload_for(setting.as_deref(), supported, uma);
+    if on {
+        tracing::info!(
+            "upload buffers in the card's memory, written through its resizable BAR \
+             (GPU upload heaps; XTP_GPU_UPLOAD=0 keeps them in system memory)"
+        );
+    } else if !uma {
+        tracing::info!(
+            supported,
+            "upload buffers in system memory (no GPU upload heaps: resizable BAR off, \
+             or XTP_GPU_UPLOAD=0)"
+        );
+    }
+    on
+}
 
 /// Whether buffers come from the pools: unless `XTP_BUFFER_POOL=0`.
 fn enabled() -> bool {
@@ -298,6 +425,9 @@ pub(crate) fn start(device: &ID3D12Device) {
     for pool in pools {
         pool.start_reserve();
     }
+    // Copies of title buffers on the card by default, unless its memory is
+    // the host's (before anything asks `cards`).
+    crate::shadow::set_cards_default(!gpu_upload_caps(device).1);
     if crate::shadow::cards() {
         let _ = card_pool(device);
     }
@@ -537,8 +667,17 @@ pub(crate) fn summary() -> Option<String> {
             } else {
                 format!(" (by caller: {callers})")
             };
+            let lean = match p.lean_released.load(Ordering::Relaxed) {
+                0 => String::new(),
+                n => format!(", {n} idle heaps given back short of memory"),
+            };
+            let card = if p.on_card.load(Ordering::Relaxed) {
+                " (on the card)"
+            } else {
+                ""
+            };
             format!(
-                "{:?} {heaps} heaps {} MiB, {} MiB used, {waits} waits {:.1} ms{callers}",
+                "{:?}{card} {heaps} heaps {} MiB, {} MiB used, {waits} waits {:.1} ms{lean}{callers}",
                 p.kind,
                 reserved >> 20,
                 (reserved - free) >> 20,
@@ -558,6 +697,8 @@ impl Pool {
             state: Mutex::default(),
             changed: Condvar::new(),
             waited: Default::default(),
+            lean_released: AtomicU64::new(0),
+            on_card: AtomicBool::new(kind == Kind::Upload && gpu_upload(device)),
         }
     }
 
@@ -585,7 +726,11 @@ impl Pool {
                 ..Default::default()
             },
             Kind::Upload => D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_UPLOAD,
+                Type: if self.on_card.load(Ordering::Relaxed) {
+                    D3D12_HEAP_TYPE_GPU_UPLOAD
+                } else {
+                    D3D12_HEAP_TYPE_UPLOAD
+                },
                 ..Default::default()
             },
             Kind::Card => D3D12_HEAP_PROPERTIES {
@@ -596,7 +741,21 @@ impl Pool {
     }
 
     /// A new heap of `size` bytes (resident once made: the VidMm wait).
+    /// An upload heap the driver refuses in the card's memory is made in
+    /// system memory, as are the pool's next ones.
     fn make_heap(&self, size: u64) -> Option<ID3D12Heap> {
+        let made = self.make_heap_once(size);
+        if made.is_none() && self.on_card.swap(false, Ordering::Relaxed) {
+            tracing::warn!(
+                mib = size >> 20,
+                "an upload heap refused in the card's memory: upload buffers in system memory"
+            );
+            return self.make_heap_once(size);
+        }
+        made
+    }
+
+    fn make_heap_once(&self, size: u64) -> Option<ID3D12Heap> {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: size,
             Properties: self.heap_properties(),
@@ -650,17 +809,34 @@ impl Pool {
                     if (spare < target || s.waiting > 0) && !s.failed {
                         break None;
                     }
-                    // An empty heap the rest of the reserve can spare.
-                    if let Some(i) = s.heaps.iter().position(|h| h.free.free == h.size)
-                        && spare - s.heaps[i].size
-                            >= target + if self.kind == Kind::Card { 0 } else { HEAP }
-                    {
+                    // An empty heap the rest of the reserve can spare: with
+                    // a heap's slack beyond it, or without once the heap
+                    // idled while the host is short of memory.
+                    let weigh = Weigh {
+                        spare,
+                        target,
+                        slack: if self.kind == Kind::Card { 0 } else { HEAP },
+                        lean: crate::host::pressure::ram_short()
+                            || crate::host::pressure::pressured(),
+                        now: std::time::Instant::now(),
+                    };
+                    if let Some(i) = s.heaps.iter().position(|h| {
+                        h.free.free == h.size && weigh.releases(h.size, h.empty_since)
+                    }) {
                         let heap = s.heaps.swap_remove(i);
+                        if spare - heap.size < target + weigh.slack {
+                            self.lean_released.fetch_add(1, Ordering::Relaxed);
+                        }
                         break Some(heap.heap);
                     }
-                    // After a failure, again only once room is wanted anew.
-                    s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
-                    if s.waiting > 0 && s.failed {
+                    // After a failure, again only once room is wanted anew
+                    // (a wake-up, not the tick that looks at idle heaps).
+                    let (woken, waited) = self
+                        .changed
+                        .wait_timeout(s, SPARE_TICK)
+                        .unwrap_or_else(|e| e.into_inner());
+                    s = woken;
+                    if !waited.timed_out() && s.waiting > 0 && s.failed {
                         s.failed = false;
                     }
                 }
@@ -727,8 +903,11 @@ impl Pool {
         if let Some(i) = s.heaps.iter().position(|h| h.id == heap) {
             let h = &mut s.heaps[i];
             h.free.give(offset, len);
-            if h.rt_reservation.is_some() && h.free.free == h.size {
-                s.heaps.swap_remove(i);
+            if h.free.free == h.size {
+                h.empty_since = Some(std::time::Instant::now());
+                if h.rt_reservation.is_some() {
+                    s.heaps.swap_remove(i);
+                }
             }
         }
         // Room for a waiting thread, or an empty heap to release.
@@ -1051,6 +1230,67 @@ mod tests {
         assert!(!by_caller(Kind::Card, 6).contains(&line));
     }
 
+    /// [`pick`]: the fullest heap with room takes a buffer, not the one
+    /// whose largest range fits best.
+    #[test]
+    fn buffers_go_to_the_fullest_heap_with_room() {
+        const M: u64 = 1 << 20;
+        // A nearly empty heap whose largest range fits best, a fuller one,
+        // an empty one.
+        let heaps = [(250 * M, 60 * M), (100 * M, 100 * M), (256 * M, 256 * M)];
+        assert_eq!(pick(heaps.into_iter(), 50 * M), Some(1), "the fullest");
+        assert_eq!(
+            pick(heaps.into_iter(), 120 * M),
+            Some(2),
+            "the only one with room"
+        );
+        assert_eq!(pick(heaps.into_iter(), 300 * M), None);
+        // Equally full: the best fit, then the first.
+        let even = [(100 * M, 90 * M), (100 * M, 70 * M), (100 * M, 70 * M)];
+        assert_eq!(pick(even.into_iter(), 60 * M), Some(1));
+    }
+
+    /// An empty heap goes past the reserve and a heap's slack; short of
+    /// memory, past the reserve alone, once it has been empty
+    /// [`SPARE_IDLE`]; never into the reserve.
+    #[test]
+    fn the_slack_heap_goes_only_idle_and_short_of_memory() {
+        let now = std::time::Instant::now();
+        let long_ago = now.checked_sub(SPARE_IDLE).unwrap();
+        let lately = now.checked_sub(SPARE_IDLE / 2).unwrap();
+        // Two empty heaps free beside a reserve of half a heap.
+        let weigh = |lean| Weigh {
+            spare: 2 * HEAP,
+            target: RESERVE,
+            slack: HEAP,
+            lean,
+            now,
+        };
+        // Within the slack: kept, short of memory or not, unless idle.
+        assert!(!weigh(false).releases(HEAP, Some(long_ago)));
+        assert!(!weigh(true).releases(HEAP, Some(lately)));
+        assert!(!weigh(true).releases(HEAP, None), "in use a moment ago");
+        assert!(weigh(true).releases(HEAP, Some(long_ago)));
+        // Past the slack: goes at once, as before.
+        let roomy = Weigh {
+            spare: 3 * HEAP,
+            ..weigh(false)
+        };
+        assert!(roomy.releases(HEAP, None));
+        // Never into the reserve, however idle.
+        let tight = Weigh {
+            spare: HEAP + RESERVE - ALIGN,
+            ..weigh(true)
+        };
+        assert!(!tight.releases(HEAP, Some(long_ago)));
+        // The card's pool has no slack: its rule is unchanged.
+        let card = Weigh {
+            slack: 0,
+            ..weigh(false)
+        };
+        assert!(card.releases(HEAP, None));
+    }
+
     #[test]
     fn ranges_take_the_best_fit_and_merge_what_comes_back() {
         let mut r = Ranges::new(10 * ALIGN);
@@ -1128,6 +1368,8 @@ mod tests {
             state: Mutex::default(),
             changed: Condvar::new(),
             waited: Default::default(),
+            lean_released: AtomicU64::new(0),
+            on_card: AtomicBool::new(false),
         }));
         let add = || {
             let heap = pool.make_heap(HEAP).expect("a heap");
@@ -1172,6 +1414,58 @@ mod tests {
         assert_eq!(s.free(), s.reserved(), "everything given back");
     }
 
+    #[test]
+    fn upload_heaps_go_to_the_card_only_where_it_gains() {
+        assert!(gpu_upload_for(None, true, false), "on by default");
+        assert!(gpu_upload_for(Some("1"), true, false));
+        assert!(!gpu_upload_for(Some("0"), true, false), "turned off");
+        assert!(!gpu_upload_for(Some(" 0 "), true, false));
+        assert!(!gpu_upload_for(None, false, false), "no GPU upload heaps");
+        assert!(!gpu_upload_for(None, true, true), "UMA: nothing to gain");
+    }
+
+    /// An upload pool makes its heap in the card's memory where the device
+    /// has GPU upload heaps (WARP has them, UMA), else in system memory;
+    /// either way its buffers take what the CPU writes.
+    #[test]
+    fn an_upload_heap_on_the_card_where_the_device_has_them() {
+        let test = "host::buffers::tests::an_upload_heap_on_the_card_where_the_device_has_them";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let (supported, uma) = gpu_upload_caps(&host.device);
+        eprintln!("{test}: GPU upload heaps {supported}, UMA {uma}");
+        let pool: &'static Pool = Box::leak(Box::new(Pool {
+            kind: Kind::Upload,
+            device: host.device.clone(),
+            state: Mutex::default(),
+            changed: Condvar::new(),
+            waited: Default::default(),
+            lean_released: AtomicU64::new(0),
+            on_card: AtomicBool::new(supported),
+        }));
+        let heap = pool.make_heap(HEAP).expect("a heap");
+        assert_eq!(pool.on_card.load(Ordering::Relaxed), supported);
+        // SAFETY: a live heap.
+        let properties = unsafe { heap.GetDesc() }.Properties;
+        let wanted = if supported {
+            D3D12_HEAP_TYPE_GPU_UPLOAD
+        } else {
+            D3D12_HEAP_TYPE_UPLOAD
+        };
+        assert_eq!(properties.Type, wanted);
+        pool.lock().add(heap, HEAP);
+        let (buffer, data) = pool.place(ALIGN).expect("an upload buffer");
+        // SAFETY: the buffer's mapping, ALIGN bytes.
+        let bytes = unsafe {
+            data.write_bytes(0x5a, ALIGN as usize);
+            std::slice::from_raw_parts(data, ALIGN as usize)
+        };
+        assert!(bytes.iter().all(|&b| b == 0x5a));
+        drop(buffer);
+    }
+
     /// A thread waiting for room gets a heap from the reserve thread, and
     /// spare empty heaps are released once the buffers go (a pool and
     /// reserve thread of the test's own).
@@ -1188,6 +1482,8 @@ mod tests {
             state: Mutex::default(),
             changed: Condvar::new(),
             waited: Default::default(),
+            lean_released: AtomicU64::new(0),
+            on_card: AtomicBool::new(false),
         }));
         std::thread::spawn(move || pool.reserve());
         // More than the reserve holds: most of them wait for heaps.

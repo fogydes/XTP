@@ -34,8 +34,8 @@
 //! the GPU at their place in the list ([`copy`], [`write`]), so they see
 //! what shaders before them wrote and later commands see their result.
 //!
-//! With `XTP_CARD_BUFFERS=1`, big title buffers have their copy in the
-//! card's own memory ([`cards`], off by default;
+//! On a discrete card, title buffers of 1 MiB and more have their copy in
+//! the card's own memory ([`cards`], off with `XTP_CARD_BUFFERS=0`;
 //! the idea comes from fxceless's VIctory fork, commit 578d459, its
 //! `cards`; reimplemented, none of its code is taken): shaders use it there
 //! without going through PCIe, and what they wrote is found on the card.
@@ -69,6 +69,16 @@ use windows::core::Interface;
 use crate::host::{HostList, host, transition, uav_barrier};
 use crate::watch::PAGE;
 
+#[path = "shadow_after.rs"]
+mod after;
+#[path = "shadow_window.rs"]
+mod window;
+#[path = "shadow_writable.rs"]
+pub(crate) mod writable;
+#[cfg(test)]
+pub(crate) use writable::register;
+pub(crate) use writable::register_as;
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// What shaders use: system memory, or the card's ([`Card`]).
@@ -93,7 +103,7 @@ pub(crate) struct Shadow {
     /// defer_gpu_write`], [`HostList::defer_gpu_copy`]): a range of it is
     /// never provably the title memory's own ([`Self::unchanged`]), since
     /// a declared write may still be waiting in a list to run.
-    gpu_written: AtomicBool,
+    pub(crate) gpu_written: AtomicBool,
     /// Per submission not finished yet whose shaders write the copy: the
     /// copy's bytes before it ran, over the ranges they write. What the GPU
     /// wrote differs.
@@ -152,9 +162,7 @@ enum CardCpu {
     Gpu(ID3D12Resource),
     /// Plain host heap of the copy's bytes, which `Shadow::data` points
     /// into. Uploads copy its uploaded ranges into one upload buffer on the
-    /// CPU first, so the same in-flight notes (`Card::uploading`) guard the
-    /// copying against a refresh overwriting the heap as guard a
-    /// [`CardCpu::Gpu`] side's staging against `CopyBufferRegion`.
+    /// CPU first, as their plan is recorded: no note in `Card::uploading`.
     Cpu(#[allow(dead_code)] Box<[u8]>),
 }
 
@@ -173,11 +181,8 @@ struct Card {
     /// The CPU's side: a D3D12 buffer in system memory, or a plain host
     /// heap ([`CardCpu`]).
     staging: CardCpu,
-    /// System memory, mapped at `after_data`, where the card copies what a
-    /// submission's GPU work wrote, at its offsets in the copy: the pieces
-    /// whose hash changed, and the destinations of its GPU copies.
-    after: ID3D12Resource,
-    after_data: *mut u8,
+    /// Where the card copies what GPU work wrote, once some did ([`after`]).
+    after: std::sync::OnceLock<after::After>,
     /// What the card side lacks of the CPU side, as offsets `[from, to)`:
     /// it goes up before the next submission's lists. Ranges refreshes
     /// copied, and the title's bytes a copy-back's merge kept.
@@ -1883,20 +1888,17 @@ impl Shadow {
             return 0;
         }
         let start = self.start as usize;
-        if let Some(card) = &self.card {
+        if let Some(card) = &self.card
+            && let src = after::data(card, self.data)
+            && src != self.data
+        {
             // What the GPU copies wrote is on the card, which copied it
             // into `after` once the submission's lists had run
             // ([`cards_around`]): the CPU side takes it, the card side
             // holds it already.
             // SAFETY: inside both mappings; the submission has run, and no
             // later GPU work writes this range before it is written back.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    card.after_data.add(from),
-                    self.data.add(from),
-                    to - from,
-                );
-            }
+            unsafe { std::ptr::copy_nonoverlapping(src.add(from), self.data.add(from), to - from) };
         }
         // The submission, for the census only.
         #[cfg(not(any(test, feature = "diagnostics")))]
@@ -2081,11 +2083,13 @@ impl Shadow {
             static RUNS: std::cell::RefCell<Vec<(usize, usize)>> =
                 const { std::cell::RefCell::new(Vec::new()) };
         }
-        // The vector compares ([`crate::compare`]) choose themselves by the
-        // CPU's AVX2, which needs no `XTP_WIDE`: their answer is the scalar
-        // merge's, only sooner ([`first_change`], [`byte_runs`]).
+        // The vector compares ([`crate::compare`]), by the CPU's AVX2: the
+        // scalar merge's answer, sooner.
         let simd = once();
-        if simd && !crate::compare::differ(title, old) {
+        let alone = simd && !crate::compare::differ(title, old);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::back_piece(alone);
+        if alone {
             RUNS.with_borrow_mut(|runs| {
                 crate::compare::byte_runs(host, old, runs);
                 if let (Some(&(first, _)), Some(&(last, len))) = (runs.first(), runs.last()) {
@@ -2096,9 +2100,9 @@ impl Shadow {
                         written += len;
                         #[cfg(any(test, feature = "diagnostics"))]
                         census::wrote(at + from, len);
-                        #[cfg(feature = "diagnostics")]
-                        crate::copystat::add(crate::copystat::C::BackRuns, 1);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::BackRuns, runs.len() as u64);
                     // Outside the changed span the mirror already matches.
                     old[first..last + len].copy_from_slice(&host[first..last + len]);
                 }
@@ -2435,6 +2439,27 @@ impl Shadow {
             return true;
         }
         self.stale_polled(from, to)
+    }
+
+    /// Whether the copy's bytes over `[from, to)` (at most 1 MiB), which a
+    /// submission in flight writes, are title memory's: a card's CPU side
+    /// is the card's from before it until its copy-back; in system memory
+    /// what the GPU wrote differs, or is the title's.
+    pub(crate) fn holds_title(&self, from: usize, to: usize) -> bool {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to || to - from > 1 << 20 {
+            return false;
+        }
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        // SAFETY: inside the CPU side's mapping.
+        let held = unsafe { std::slice::from_raw_parts(self.data.add(from - start), to - from) };
+        TITLE.with_borrow_mut(|title| {
+            title.resize(to - from, 0);
+            read_whole(from, title) && !crate::compare::differ(held, title)
+        })
     }
 
     /// [`Shadow::update_gaps`] of `[from, to)` (inside the buffer) where no
@@ -5028,32 +5053,44 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether the copies of big title buffers are in the card's own memory
-/// (see the module): with `XTP_CARD_BUFFERS=1`. Off by default, every copy
-/// in system memory as before: there shaders read and write it through
-/// PCIe, and finding what they wrote takes a snapshot of each declared
-/// range before the submission and a compare after it, on the CPU: 41.9
-/// and about 80 ms of a Series S world frame, for about 620 MB a frame
-/// (docs/analysis/lazy-copyback.md, session lazyback-mirrors-ab).
-///
-/// shortcut: off until measured on the PC. Its one Series S session there
-/// (n1b-cards, 2026-11-25 01:28) had a title submission run 19.7 s on the
-/// GPU, and the title stopped itself (its watchdog, a write to 0 at RVA
-/// `0x23cf683`); the cause is not known (the card's pool takes 512 MiB of
-/// the card's memory more, near the VidMm admission threshold of
-/// docs/analysis/stall.md?). On the cloud L4, 214 s of world ran with it
-/// and no slow frame, but the merge of what the card found changed still
-/// cost 71 to 78 ms a frame there, and copies in system memory compared
-/// about 230 MB a frame.
+/// [`cards`]'s default: on for a discrete card.
+static CARDS_DEFAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Sets [`cards`]'s default (off for UMA, where nothing is gained), before
+/// any [`cards`].
+pub(crate) fn set_cards_default(on: bool) {
+    let _ = CARDS_DEFAULT.set(on);
+}
+
+/// Whether copies of title buffers of [`card_limits`]'s least size and more
+/// are in the card's memory (see the module): `XTP_CARD_BUFFERS=1` on, `0`
+/// off, else the device's default (off in tests). In system memory shaders
+/// reach a copy through PCIe, it holds RAM pinned, and a snapshot and a CPU
+/// compare find what they wrote.
 pub(crate) fn cards() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("XTP_CARD_BUFFERS").is_ok_and(|v| v.trim() == "1");
+        let default = !cfg!(test) && CARDS_DEFAULT.get().copied().unwrap_or(false);
+        let on = cards_for(std::env::var("XTP_CARD_BUFFERS").ok().as_deref(), default);
         if on {
-            tracing::info!("copies of big title buffers in the card's memory (XTP_CARD_BUFFERS=1)");
+            let (least, most) = card_limits();
+            tracing::info!(
+                least_kib = least >> 10,
+                budget_mib = most >> 20,
+                "title buffer copies on the card (XTP_CARD_BUFFERS=0: in system memory)"
+            );
         }
         on
     })
+}
+
+/// [`cards`] for `XTP_CARD_BUFFERS`: `1` on, `0` off, else `default`.
+fn cards_for(setting: Option<&str>, default: bool) -> bool {
+    match setting.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => default,
+    }
 }
 
 /// Whether short aligned uploads into copies on the card go through the scatter
@@ -5068,27 +5105,26 @@ fn card_scatter() -> bool {
 }
 
 /// Parses card-buffer size limits from `min_kb` (`XTP_CARD_BUFFERS_MIN_KB`),
-/// falling back to `min_mb` (`XTP_CARD_BUFFERS_MIN_MB`, default 16 MiB),
+/// falling back to `min_mb` (`XTP_CARD_BUFFERS_MIN_MB`, default 1 MiB),
 /// clamped to at least 64 KiB, and `max_mb` (`XTP_CARD_BUFFERS_MB`, default
-/// 512 MiB).
+/// 1536 MiB).
 fn card_limits_for(min_kb: Option<&str>, min_mb: Option<&str>, max_mb: Option<&str>) -> (u64, u64) {
     let parse = |raw: Option<&str>| raw.and_then(|v| v.trim().parse::<u64>().ok());
     let min = if let Some(kb) = parse(min_kb) {
         kb << 10
     } else {
-        parse(min_mb).unwrap_or(16) << 20
+        parse(min_mb).unwrap_or(1) << 20
     }
     .max(1 << 16);
-    let max = parse(max_mb).unwrap_or(512) << 20;
+    let max = parse(max_mb).unwrap_or(1536) << 20;
     (min, max)
 }
 
 /// The smallest title buffer whose copy goes to the card's memory, and the
 /// most bytes of such copies at once: `XTP_CARD_BUFFERS_MIN_KB` (takes
-/// precedence, floored at 64 KiB) or `XTP_CARD_BUFFERS_MIN_MB` (16), and
-/// `XTP_CARD_BUFFERS_MB` (512). A buffer past the budget keeps its copy in
-/// system memory, as before. The Series S world makes seven buffers of 24
-/// MB or more, 383 MB in all (session lazyback-mirrors-ab).
+/// precedence, floored at 64 KiB) or `XTP_CARD_BUFFERS_MIN_MB` (1), and
+/// `XTP_CARD_BUFFERS_MB` (1536). A buffer past the budget keeps its copy in
+/// system memory, as before.
 fn card_limits() -> (u64, u64) {
     static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *LIMITS.get_or_init(|| {
@@ -5144,26 +5180,33 @@ pub(crate) fn card_summary() -> Option<String> {
         .filter(|w| w.strong_count() > 0)
         .count();
     Some(format!(
-        "{copies} title buffer copies on the card, {} MiB",
-        CARD_BYTES.load(Ordering::Relaxed) >> 20
+        "{copies} title buffer copies on the card, {} MiB, {}",
+        CARD_BYTES.load(Ordering::Relaxed) >> 20,
+        after::summary()
     ))
 }
 
-/// Whether copies in the card's memory may keep their CPU side in plain
-/// host heap memory ([`CardCpu::Cpu`]) instead of a D3D12 system-memory
-/// buffer (ported from vix0e0e/VIctory-LITE, GPL-3.0, `card_cpu_heap_ok`):
-/// a heap stays out of WDDM's shared GPU memory, so the card buffers' CPU
-/// sides stop weighing on the shared segment the pressure guard
-/// ([`crate::host::pressure`]) watches.
+/// Whether copies in the card's memory keep their CPU side in plain host
+/// heap memory ([`CardCpu::Cpu`]) instead of a D3D12 system-memory buffer
+/// (ported from vix0e0e/VIctory-LITE, GPL-3.0, `card_cpu_heap_ok`): unless
+/// `XTP_CARD_CPU_HEAP=0` (under test, only with `1`). A heap stays out of
+/// WDDM's shared memory, which stays in RAM while the GPU may use it: on a
+/// 16 GiB host short of RAM, a world session ran at 2.1 fps median against
+/// 1.3 with D3D12 buffers, its worst frame 3.4 s against 28 s, refreshing
+/// into the heaps at about 1 GB/s.
 fn card_cpu_heap_ok() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| card_cpu_heap_for(std::env::var_os("XTP_CARD_CPU_HEAP").as_deref()))
 }
 
-/// [`card_cpu_heap_ok`] for `XTP_CARD_CPU_HEAP`'s value: on by default,
-/// off when the setting says `0`.
+/// [`card_cpu_heap_ok`] for `XTP_CARD_CPU_HEAP`'s value: `1` on, `0` off,
+/// else on (off under test).
 fn card_cpu_heap_for(text: Option<&std::ffi::OsStr>) -> bool {
-    text.is_none_or(|v| v != "0")
+    match text.and_then(std::ffi::OsStr::to_str) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !cfg!(test),
+    }
 }
 
 /// The card side of a copy of `size` bytes, its CPU side's bytes' pointer,
@@ -5171,9 +5214,20 @@ fn card_cpu_heap_for(text: Option<&std::ffi::OsStr>) -> bool {
 /// memory: [`cards`] is on, `size` is within [`card_limits`] and below
 /// 4 GiB (the card's passes count in 32 bits), and the card's passes could
 /// be made ([`work`]). The CPU side is a plain heap when
-/// [`card_cpu_heap_ok`], else a D3D12 system-memory buffer.
-fn card_for(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut u8, Card)> {
+/// [`card_cpu_heap_ok`], else a D3D12 system-memory buffer. A writable
+/// buffer (`w`) may be smaller ([`writable::least`]), a window (`None`,
+/// [`window`]) any size.
+fn card_for(
+    host: &crate::host::Host,
+    size: u64,
+    w: Option<bool>,
+) -> Option<(ID3D12Resource, *mut u8, Card)> {
     let (least, most) = card_limits();
+    let least = match w {
+        Some(false) => least,
+        Some(true) => writable::least(least),
+        None => 0,
+    };
     if !cards() || size < least || size > 0xFFFF_0000 {
         return None;
     }
@@ -5193,17 +5247,17 @@ fn card_for(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut
         reserved = reserve();
     }
     if !reserved {
-        tracing::info!(
-            size,
-            most,
-            "a big title buffer's copy stays in system memory: the card's budget for them is \
-             taken (XTP_CARD_BUFFERS_MB)"
-        );
+        if w.is_some() {
+            tracing::info!(
+                size,
+                most,
+                "a big title buffer's copy stays in system memory: the card's budget for them \
+                 is taken (XTP_CARD_BUFFERS_MB)"
+            );
+        }
         return None;
     }
-    let made = crate::host::buffers::card_buffer(&host.device, size)
-        .and_then(|buffer| Some((buffer, host.shared_buffer(size)?)));
-    let Some((buffer, (after, after_data))) = made else {
+    let Some(buffer) = crate::host::buffers::card_buffer(&host.device, size) else {
         CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
     };
@@ -5224,8 +5278,7 @@ fn card_for(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut
     };
     let card = Card {
         staging,
-        after,
-        after_data,
+        after: Default::default(),
         // The card side's bytes are undefined until the CPU side's have
         // gone up: all of them first.
         dirty: Mutex::new(vec![(0, size as usize)]),
@@ -5374,7 +5427,8 @@ impl Shadow {
             // its pieces over this range's edges meanwhile: the same bytes,
             // as no GPU work writes the range before it is copied back.
             unsafe {
-                std::ptr::copy_nonoverlapping(card.after_data.add(from), gpu.as_mut_ptr(), n)
+                let after = after::data(card, self.data);
+                std::ptr::copy_nonoverlapping(after.add(from), gpu.as_mut_ptr(), n)
             };
             merged.copy_from_slice(gpu);
             // SAFETY: inside the CPU side's mapping, which nothing else
@@ -5420,6 +5474,23 @@ impl Shadow {
                 }
             }
             if !dirty.is_empty() {
+                // Where a later submission in flight declares writes (its
+                // card passes wait for this copy-back, `Batch::gpu_write`),
+                // the card side its shaders and compare ran over lacks
+                // these: the CPU side keeps the card's bytes, its merge's
+                // "before", and the title's stay in title memory (their
+                // pages are not current; a later refresh takes them).
+                let start = self.start as usize;
+                let busy = self.busy();
+                dirty.retain(|&(a, b)| {
+                    let later = busy.iter().any(|l| {
+                        l.submission > submission && l.from < start + b && start + a < l.to
+                    });
+                    if later {
+                        old[a - from..b - from].copy_from_slice(&gpu[a - from..b - from]);
+                    }
+                    !later
+                });
                 lock(&card.dirty).extend(dirty);
             }
             written
@@ -5581,6 +5652,9 @@ pub(crate) fn cards_around(submission: u64) -> CardLists {
         if uploads.is_empty() && spans.is_empty() && fetches.is_empty() {
             continue;
         }
+        if !spans.is_empty() || !fetches.is_empty() {
+            after::make(card);
+        }
         jobs.push(Job {
             shadow,
             uploads,
@@ -5636,70 +5710,7 @@ const MARKS: usize = 1 << 14;
 /// word, so a change of one word always changes the thread's result; the
 /// group's results are joined by xor, which keeps that. Changes of several
 /// words could cancel out with odds of about 2^-128.
-const CARD_PASS: &str = r#"
-#define RS "RootConstants(num32BitConstants=3, b0), UAV(u0), UAV(u1), UAV(u2)"
-cbuffer Way : register(b0) {
-    uint mode;
-    uint first;  // the dispatch's first record (mode 3: the mark's word)
-    uint size;   // the copy's bytes on the card (mode 3: the ticket)
-};
-RWByteAddressBuffer card : register(u0);
-RWByteAddressBuffer after : register(u1);
-RWByteAddressBuffer records : register(u2);
-groupshared uint4 lanes[256];
-groupshared uint changed;
-
-uint4 mix(uint4 s) {
-    s *= uint4(0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du, 0x27D4EB2Fu);
-    s ^= s >> 15;
-    s.x += s.w;
-    s.y += s.x;
-    s.z += s.y;
-    s.w += s.z;
-    return s;
-}
-
-[RootSignature(RS)]
-[numthreads(256, 1, 1)]
-void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
-    if (mode == 3u) {
-        if (group.x == 0u && t == 0u) after.Store(first * 4u, size);
-        return;
-    }
-    uint at = (first + group.x) * 32u;
-    uint lo = records.Load(at) & ~15u;
-    uint hi = min((records.Load(at + 4u) + 15u) & ~15u, size);
-    if (mode != 2u) {
-        uint4 h = uint4(t, t ^ 0x6A09E667u, 0xBB67AE85u - t, 0x3C6EF372u);
-        for (uint b = lo + t * 16u; b < hi; b += 4096u) {
-            h = mix(h ^ card.Load4(b));
-        }
-        lanes[t] = mix(h);
-        GroupMemoryBarrierWithGroupSync();
-        [unroll]
-        for (uint n = 128u; n > 0u; n >>= 1u) {
-            if (t < n) {
-                lanes[t] ^= lanes[t + n];
-            }
-            GroupMemoryBarrierWithGroupSync();
-        }
-        uint4 sum = lanes[0];
-        if (mode == 0u) {
-            if (t == 0u) records.Store4(at + 16u, sum);
-            return;
-        }
-        if (t == 0u) {
-            changed = any(sum != records.Load4(at + 16u)) ? 1u : 0u;
-            records.Store(at + 8u, changed);
-        }
-        GroupMemoryBarrierWithGroupSync();
-        if (changed == 0u) return;
-    }
-    for (uint c = lo + t * 16u; c < hi; c += 4096u) {
-        after.Store4(c, card.Load4(c));
-    }
-}
-"#;
+const CARD_PASS: &str = include_str!("shadow_card.hlsl");
 
 /// The ways of [`CARD_PASS`].
 const HASH: u32 = 0;
@@ -5725,23 +5736,7 @@ fn scatter_run(a: usize, b: usize) -> bool {
 
 /// Scatters short aligned dirty word runs straight into a card buffer UAV in
 /// one compute pass per card buffer instead of issuing many tiny copies.
-const SCATTER_PASS: &str = r#"
-#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
-cbuffer Head : register(b0) {
-    uint first;
-    uint count;
-};
-ByteAddressBuffer pairs : register(t0);
-RWByteAddressBuffer card : register(u0);
-
-[RootSignature(RS)]
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= count) return;
-    uint2 p = pairs.Load2((first + id.x) * 8u);
-    card.Store(p.x, p.y);
-}
-"#;
+const SCATTER_PASS: &str = include_str!("shadow_scatter.hlsl");
 
 /// Compiles a compute shader containing an embedded root signature into a
 /// `(ID3D12RootSignature, ID3D12PipelineState)` pair.
@@ -6122,7 +6117,11 @@ impl CardWork {
         let mut parts = 0;
         let mut uploads = Vec::new();
         for job in &jobs {
-            if pending_fence && !job.uploads.is_empty() {
+            let gpu_reads = |c: &Card| matches!(c.staging, CardCpu::Gpu(_));
+            if pending_fence
+                && !job.uploads.is_empty()
+                && job.shadow.card.as_ref().is_some_and(gpu_reads)
+            {
                 uploads.push((job.shadow.clone(), job.uploads.clone()));
             }
             let Some(card) = &job.shadow.card else {
@@ -6443,7 +6442,7 @@ impl CardWork {
         let after = if way == HASH {
             &job.shadow.buffer
         } else {
-            &card.after
+            after::buffer(card, &job.shadow.buffer)
         };
         // SAFETY: as the caller vouches.
         unsafe {
@@ -6485,6 +6484,7 @@ impl CardWork {
 struct Entry {
     end: u64,
     generation: u64,
+    writable: bool,
     shadow: Option<Arc<Shadow>>,
 }
 
@@ -6526,6 +6526,7 @@ impl BufferTable {
             Entry {
                 end,
                 generation: self.next_generation,
+                writable: false,
                 shadow: None,
             },
         );
@@ -6589,11 +6590,6 @@ fn buffers() -> std::sync::MutexGuard<'static, BufferTable> {
     BUFFERS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A title buffer exists at `start` (`len` bytes).
-pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert((start, resource), len);
-}
-
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     let removed = buffers().remove((start, resource));
@@ -6606,7 +6602,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// len)`, made on first use.
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    let (key, entry_end, generation) = {
+    let (key, entry_end, generation, w) = {
         let map = buffers();
         let found = map
             .locate(address, len)
@@ -6621,7 +6617,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
                 s.note_lookup(address, end);
                 return Some(s.clone());
             }
-            Some((&key, e)) => (key, e.end, e.generation),
+            Some((&key, e)) => (key, e.end, e.generation, e.writable),
             None => {
                 drop(map);
                 return loose(address, end);
@@ -6635,9 +6631,9 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // Shaders write some buffers (unordered access), so not upload memory.
     let size = len.next_multiple_of(1 << 16);
     let host = host()?;
-    // The copy's CPU side is a plain heap when a carded one is made
-    // ([`card_cpu_heap_ok`]), keeping it out of WDDM's shared GPU memory.
-    let (buffer, data, card) = match card_for(host, size) {
+    // The copy's CPU side is a plain heap only when asked
+    // ([`card_cpu_heap_ok`]).
+    let (buffer, data, card) = match card_for(host, size, Some(w)) {
         Some((buffer, data, card)) => {
             crate::host::name(&buffer, || {
                 format!("title buffer {:#x}+{len:#x} on the card", key.0)
@@ -6934,9 +6930,8 @@ pub(crate) fn write(list: &HostList, address: u64, value: u64, bytes: usize) -> 
 /// memory, whose CPU writes and copy-backs are all a copy ever reflects.
 ///
 /// The window size, once per process ([`window`]): `XTP_SHADOW_WINDOW_KIB`,
-/// or 1 MiB. One MiB windows hold what the world's lookups touch at about
-/// half the 4 MiB cost (`loose_use` counts both); a smaller one holds more
-/// windows in [`LOOSE`] and copies in smaller pieces.
+/// or 256 KiB. A world session's windows held 434 MiB of system memory at
+/// 256 KiB, 852 MiB at 1 MiB, for as many bytes copied a frame.
 /// The loose window size in bytes, at most 4 MiB (`XTP_SHADOW_WINDOW_KIB`'s
 /// cap).
 fn window() -> u64 {
@@ -6946,13 +6941,13 @@ fn window() -> u64 {
 
 /// The window size in bytes for a `XTP_SHADOW_WINDOW_KIB` value in KiB:
 /// rounded down to a power of two within 256 KiB to 4 MiB; unset, empty or
-/// unreadable: 1 MiB, or the 4 MiB the copies always held under test, as
+/// unreadable: 256 KiB, or the 4 MiB the copies always held under test, as
 /// the tests count on it (a child process of [`alone_with`] still gets the
 /// variable's size).
 fn window_for(asked: Option<&str>) -> u64 {
     const MIN_KIB: u64 = 256;
     const MAX_KIB: u64 = 4 << 10;
-    let default = if cfg!(test) { MAX_KIB } else { 1 << 10 };
+    let default = if cfg!(test) { MAX_KIB } else { MIN_KIB };
     let kib = asked
         .and_then(|asked| asked.parse::<u64>().ok())
         .filter(|kib| *kib > 0)
@@ -7005,19 +7000,17 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
         return Some(shadow);
     }
     // Made without the lock held, as in `find`.
-    let (buffer, data) = host()?.shared_buffer(len)?;
-    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+    let (buffer, data, card) = window::buffer(host()?, start, len)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let made = Arc::new(Shadow::new(buffer, data, gpu, start, len, None));
+    let made = Arc::new(Shadow::new(buffer, data, gpu, start, len, card));
+    carded(&made);
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     // The first one made stays (the clone held here keeps it lone no
     // longer, so the trim below leaves it be).
     let shadow = map.entry((start, len)).or_insert(made).clone();
-    // A window made past the budget trims the lone ones at once: between
-    // two sweeps (64 submissions) a world that streams its lookups makes
-    // windows faster than the sweeps come, and the overshoot is the
-    // commit that pages a 16 GiB host ([`evict_cold`]).
+    // Past the budget, trimmed at once: sweeps come too seldom
+    // ([`evict_cold`]).
     let trimmed = trim_loose_locked(&mut map, SUBMISSIONS.load(Ordering::Relaxed), now_secs());
     drop(map);
     // Dropped with the lock released: a `Shadow` frees a GPU resource.
@@ -7184,7 +7177,7 @@ pub(crate) fn near(va: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Title memory as the runtime reserves it, write-watched and touched:
@@ -7312,11 +7305,14 @@ mod tests {
         c[k as usize]
     }
 
+    #[path = "../../shadow_gate_tests.rs"]
+    mod gate;
+
     /// Runs `body` in a process of its own: the test binary again, with
     /// this test alone. Guarded blocks and the order of the vectored
     /// handlers are the process's, and the guard's own tests count the
     /// guarded blocks (they hold a lock of theirs for it).
-    fn alone(test: &str, body: impl FnOnce()) {
+    pub(crate) fn alone(test: &str, body: impl FnOnce()) {
         alone_with(test, &[], body);
     }
 
@@ -7751,10 +7747,8 @@ mod tests {
     }
 
     /// A window made past the budget trims the lone ones at once, without
-    /// waiting for a sweep ([`loose`]): between two sweeps a world that
-    /// streams its lookups makes windows faster than the sweeps come. In a
-    /// process of its own: the budget, the window size and the cold tests
-    /// are read once, and [`LOOSE`] is shared.
+    /// waiting for a sweep ([`loose`]). In a process of its own: the
+    /// budget, the window size and the cold tests are read once.
     #[test]
     fn a_window_made_past_the_budget_trims_the_lone_ones() {
         let test = "shadow::tests::a_window_made_past_the_budget_trims_the_lone_ones";
@@ -8640,15 +8634,19 @@ mod tests {
 
     #[test]
     fn card_limits_prefers_min_kb_and_clamps_to_page_floor() {
-        assert_eq!(card_limits_for(None, None, None), (16 << 20, 512 << 20));
+        assert_eq!(card_limits_for(None, None, None), (1 << 20, 1536 << 20));
         assert_eq!(
             card_limits_for(Some("64"), Some("16"), Some("1024")),
             (64 << 10, 1024 << 20)
         );
         assert_eq!(
             card_limits_for(Some("16"), Some("8"), None),
-            (1 << 16, 512 << 20)
+            (1 << 16, 1536 << 20)
         );
+        assert!(cards_for(Some("1"), false));
+        assert!(!cards_for(Some(" 0 "), true));
+        assert!(cards_for(None, true), "the device's default");
+        assert!(!cards_for(None, false));
         assert_eq!(
             card_limits_for(Some("bad"), Some("32"), Some("256")),
             (32 << 20, 256 << 20)
@@ -8679,8 +8677,7 @@ mod tests {
         let gpu_addr = unsafe { buffer.GetGPUVirtualAddress() };
         let card = Card {
             staging: CardCpu::Gpu(staging),
-            after,
-            after_data,
+            after: after::made(after, after_data, SIZE),
             dirty: Mutex::default(),
             uploading: Mutex::default(),
             parts: Mutex::default(),
@@ -8732,9 +8729,9 @@ mod tests {
 
     /// [`card_cpu_heap_for`], for `XTP_CARD_CPU_HEAP`'s text.
     #[test]
-    fn card_cpu_heap_defaults_on_and_zero_turns_it_off() {
-        assert!(card_cpu_heap_for(None));
-        assert!(card_cpu_heap_for(Some(std::ffi::OsStr::new(""))));
+    fn card_cpu_heap_is_off_unless_asked() {
+        assert!(!card_cpu_heap_for(None));
+        assert!(!card_cpu_heap_for(Some(std::ffi::OsStr::new(""))));
         assert!(card_cpu_heap_for(Some(std::ffi::OsStr::new("1"))));
         assert!(!card_cpu_heap_for(Some(std::ffi::OsStr::new("0"))));
     }
@@ -8761,8 +8758,7 @@ mod tests {
         let data = heap.as_mut_ptr();
         let card = Card {
             staging: CardCpu::Cpu(heap),
-            after,
-            after_data,
+            after: after::made(after, after_data, SIZE),
             dirty: Mutex::default(),
             uploading: Mutex::default(),
             parts: Mutex::default(),

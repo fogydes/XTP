@@ -49,6 +49,12 @@ pub(crate) enum C {
     BackReads,
     BackRuns,
     BackKept,
+    /// Pieces (64 KiB at most) of GPU changes put back into title memory,
+    /// and of them those the title wrote too since the snapshot: what
+    /// the card would have to leave to the CPU if it wrote title memory
+    /// itself where the title left a piece alone.
+    BackPieces,
+    BackTitled,
     Runs,
     RunUs,
     Queries,
@@ -103,6 +109,14 @@ pub(crate) enum C {
     CardCompared,
     CardChanged,
     CardBackUs,
+    /// Submissions whose card passes waited on the GPU for an earlier
+    /// copy-back (`Batch::gpu_write`), and refreshes over a range in
+    /// flight that a closer look let go without waiting
+    /// (`Shadow::holds_title`).
+    CardGated,
+    CardHeld,
+    /// Those refreshes over copies in system memory.
+    SystemHeld,
     /// `XTP_FULL_REFRESH=<n>`: host copies taken whole before a
     /// submission, their bytes and time in microseconds.
     FullRefreshes,
@@ -127,13 +141,42 @@ pub(crate) enum C {
     DeferredBytes,
     CapacityCopies,
     BackScanNs,
-    Count,
+    /// Refreshes' waits for submissions in flight (`Batch::flush_ranges`)
+    /// by reason (`host::timeline::RefreshWait`, in its order), and the
+    /// microseconds each waited; then those for a copy in system memory's
+    /// own writes by the kind of copy (`shadow::writable::kind`).
+    RefreshWaits,
+    RefreshWaitsUs = C::RefreshWaits as isize + SLOTS as isize,
+    Count = C::RefreshWaitsUs as isize + SLOTS as isize,
+}
+/// The reasons a refresh waits (`host::timeline::RefreshWait`).
+const REASONS: usize = 6;
+/// Those reasons, then the kinds of copy in system memory.
+const SLOTS: usize = REASONS + 4;
+
+/// One wait of a refresh of `shadow`, `us` long, for reason `why`.
+pub(crate) fn refresh_wait(why: crate::host::RefreshWait, us: u64, shadow: &crate::shadow::Shadow) {
+    let add = |i: usize| {
+        COUNT[C::RefreshWaits as usize + i].fetch_add(1, Relaxed);
+        COUNT[C::RefreshWaitsUs as usize + i].fetch_add(us, Relaxed);
+    };
+    add(why as usize);
+    if why == crate::host::RefreshWait::Same {
+        add(REASONS + crate::shadow::writable::kind(shadow));
+    }
 }
 const COUNTERS: usize = C::Count as usize;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
     COUNT[c as usize].fetch_add(n, Relaxed);
+}
+
+/// A piece of GPU changes put back; `alone`: the title wrote none of it
+/// since the snapshot.
+pub(crate) fn back_piece(alone: bool) {
+    add(C::BackPieces, 1);
+    add(C::BackTitled, u64::from(!alone));
 }
 
 /// How copies run: 0 guarded (as always), 1 plain, 2 not at all, 3 the
@@ -195,7 +238,8 @@ pub(crate) fn log(frames: f64) {
          {:.0} updates over {:.1} MB copied {:.1} MB ({:.1} MB plain in {:.2} ms, {:.1} MB unreadable) \
          and skipped \
          {:.1} MB ({:.0} updates whole); copy-back compared {:.1} MB, read {:.1} MB in {:.0} \
-         reads, wrote {:.0} runs, kept {:.0} title bytes; {:.0} runs {:.1} ms; {:.0} queries \
+         reads, wrote {:.0} runs, kept {:.0} title bytes, put back {:.0} pieces ({:.1} the title \
+         wrote too); {:.0} runs {:.1} ms; {:.0} queries \
          {:.2} ms, moves {:.2} ms, \
          {:.2} MB unmapped; {:.0} page faults; {:.0} watches {:.2} ms, {:.1} MB checked, {:.1} MB \
          unchanged; {:.1} fallbacks; {:.0} guard faults; guard {:.2} ms, {:.0} view queries, \
@@ -220,6 +264,8 @@ pub(crate) fn log(frames: f64) {
         c[C::BackReads as usize],
         c[C::BackRuns as usize],
         c[C::BackKept as usize],
+        c[C::BackPieces as usize],
+        c[C::BackTitled as usize],
         c[C::Runs as usize],
         ms(c[C::RunUs as usize]),
         c[C::Queries as usize],
@@ -290,12 +336,54 @@ pub(crate) fn log(frames: f64) {
             mb(c[C::BackComparedBig as usize]),
         );
     }
+    let waits = |i: usize| {
+        (
+            c[C::RefreshWaits as usize + i],
+            ms(c[C::RefreshWaitsUs as usize + i]),
+        )
+    };
+    if (0..REASONS).any(|i| waits(i).0 > 0.0) {
+        let [labels, other, same, cbv, upload, same_card] = [0, 1, 2, 3, 4, 5].map(waits);
+        let [loose, small, middle, big] = [6, 7, 8, 9].map(waits);
+        let held = c[C::SystemHeld as usize];
+        tracing::info!(
+            "refreshes' waits for submissions per frame, by reason: bottom-of-pipe writes \
+             {:.1} ({:.1} ms), another copy's writes {:.1} ({:.1} ms), this copy's writes over \
+             pages the title wrote {:.1} ({:.1} ms; of them on the card {:.1}, {:.1} ms; in \
+             system memory, loose windows {:.1}, {:.1} ms, buffers under 64 KiB {:.1}, {:.1} ms, \
+             under 1 MiB {:.1}, {:.1} ms, larger {:.1}, {:.1} ms), CBV copies reading it {:.1} \
+             ({:.1} ms), uploads to the card {:.1} ({:.1} ms); in system memory {:.1} went on \
+             after a closer look",
+            labels.0,
+            labels.1,
+            other.0,
+            other.1,
+            same.0 + same_card.0,
+            same.1 + same_card.1,
+            same_card.0,
+            same_card.1,
+            loose.0,
+            loose.1,
+            small.0,
+            small.1,
+            middle.0,
+            middle.1,
+            big.0,
+            big.1,
+            cbv.0,
+            cbv.1,
+            upload.0,
+            upload.1,
+            held,
+        );
+    }
     if let Some(cards) = crate::shadow::card_summary() {
         tracing::info!(
             "copies on the card per frame ({cards}): {:.0} ranges declared, no snapshot; {:.1} \
              plans in {:.2} ms; up {:.1} MB in {:.0} ranges; {:.0} pieces hashed before and \
              after; fetched {:.2} MB; at copy-back compared {:.1} MB on the card, {:.2} MB \
-             changed, merged in {:.2} ms",
+             changed, merged in {:.2} ms; {:.1} submissions waited on the GPU for a copy-back, \
+             {:.1} refreshes over writes in flight went on",
             c[C::CardDeclared as usize],
             c[C::CardPlans as usize],
             ms(c[C::CardPlanUs as usize]),
@@ -306,6 +394,8 @@ pub(crate) fn log(frames: f64) {
             mb(c[C::CardCompared as usize]),
             mb(c[C::CardChanged as usize]),
             ms(c[C::CardBackUs as usize]),
+            c[C::CardGated as usize],
+            c[C::CardHeld as usize],
         );
     }
     // With `XTP_COPYBACK_CENSUS`: what the CPU touches of what came back.

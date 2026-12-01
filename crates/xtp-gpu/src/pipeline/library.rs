@@ -1023,6 +1023,7 @@ struct Settled {
 fn settle(dir: &Path, id: &str, kept: usize, budget: u64) -> std::io::Result<Settled> {
     let _one = GENERATIONS.lock().unwrap_or_else(|e| e.into_inner());
     std::fs::create_dir_all(dir)?;
+    sweep_orphans(dir);
     let mut list = read_generations(dir);
     let mut found: Vec<String> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
@@ -1060,6 +1061,68 @@ fn settle(dir: &Path, id: &str, kept: usize, budget: u64) -> std::io::Result<Set
         evicted,
         new,
     })
+}
+
+/// Removes the library files a process left half written in `dir`
+/// (`host-pipelines-<id>.<pid>.tmp`, [`write_library`]) when that process
+/// is gone: one ended while it wrote leaves one, of the library's size
+/// (1.5 GB in a world session), at each session.
+fn sweep_orphans(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let (mut files, mut bytes) = (0, 0);
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(orphan_pid) else {
+            continue;
+        };
+        if pid == std::process::id() || alive(pid) {
+            continue;
+        }
+        let size = entry.metadata().map_or(0, |m| m.len());
+        if std::fs::remove_file(entry.path()).is_ok() {
+            files += 1;
+            bytes += size;
+        }
+    }
+    if files > 0 {
+        tracing::info!(
+            files,
+            mib = bytes >> 20,
+            "host pipeline library: files left half written by ended processes removed"
+        );
+    }
+}
+
+/// The process of a half-written library file's name, if it is one.
+fn orphan_pid(name: &str) -> Option<u32> {
+    let (stem, pid) = name
+        .strip_prefix("host-pipelines-")?
+        .strip_suffix(".tmp")?
+        .rsplit_once('.')?;
+    is_id(stem).then_some(())?;
+    pid.parse().ok()
+}
+
+/// Whether process `pid` still runs (unknown counts as running).
+fn alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE: u32 = 259;
+    // SAFETY: a query-only handle to another process, closed below.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        // SAFETY: a plain read of this thread's last error.
+        return unsafe { GetLastError() } != ERROR_INVALID_PARAMETER;
+    }
+    let mut code = 0;
+    // SAFETY: the handle opened above, into our own variable.
+    let read = unsafe { GetExitCodeProcess(process, &mut code) };
+    // SAFETY: the handle opened above, closed once.
+    unsafe { CloseHandle(process) };
+    read == 0 || code == STILL_ACTIVE
 }
 
 /// Starts generation `place` as the most recently opened one of `list`
@@ -1307,6 +1370,7 @@ fn open(device: &ID3D12Device1, blob: Blob, names: Option<&str>) -> Option<Libra
         match make(device, blob.bytes()) {
             Ok(library) => {
                 let read = names.and_then(|text| Names::read(text, blob.bytes()));
+                SIZE.store(blob.len() as u64, Ordering::Relaxed);
                 tracing::info!(
                     bytes = blob.len(),
                     mapped = matches!(blob, Blob::Mapped(_)),
@@ -1568,7 +1632,6 @@ pub(crate) enum Saved {
 /// for it.
 pub(crate) fn save(now: bool) -> Saved {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let (Some(dir), Some(Settled { place, lineage, .. })) = (DIR.get(), current()) else {
         return Saved::Nothing;
     };
@@ -1581,11 +1644,13 @@ pub(crate) fn save(now: bool) -> Saved {
     };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        let every = save_every(SIZE.load(Ordering::Relaxed));
+        if !now && last.is_some_and(|t| t.elapsed() < every) {
             return Saved::Nothing;
         }
         *last = Some(std::time::Instant::now());
     }
+    let began = std::time::Instant::now();
     let mut library_bytes = None;
     let saved = write_library(library, place, now, |bytes| {
         library_bytes = bytes;
@@ -1623,12 +1688,19 @@ pub(crate) fn save(now: bool) -> Saved {
             recorded = super::record::kept(),
             lock_wait_ms = LOCK_US.load(Ordering::Relaxed) / 1000,
             load_ms = LOAD_US.load(Ordering::Relaxed) / 1000,
+            save_ms = began.elapsed().as_millis() as u64,
+            save_lock_ms = SAVE_STEPS[0].load(Ordering::Relaxed) / 1000,
+            serialize_ms = SAVE_STEPS[1].load(Ordering::Relaxed) / 1000,
+            flush_ms = SAVE_STEPS[2].load(Ordering::Relaxed) / 1000,
             "host pipeline library saved"
         );
         Ok(true)
     });
     if let Saved::Failed(e) = &saved {
         tracing::warn!(error = %e, "host pipeline library not saved");
+    }
+    if let Some(bytes) = library_bytes {
+        SIZE.store(bytes as u64, Ordering::Relaxed);
     }
     // A new generation written: the list says it holds its translator's
     // pipelines alone now, and its size (the last save's, a precook's
@@ -1645,6 +1717,43 @@ pub(crate) fn save(now: bool) -> Saved {
         tracing::warn!(error = %e, "host pipeline library generations not listed");
     }
     saved
+}
+
+/// The last save's steps, in microseconds: waiting for the library's lock
+/// (loads under way hold it shared), serialising under it, and flushing
+/// the file after.
+static SAVE_STEPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The library's size as last loaded or saved, in bytes: what the next
+/// save would write ([`save_every`]).
+static SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// How long a save waits after the last one while a session goes on, for a
+/// library of `bytes`: 20 s up to 256 MiB, and as much longer as it is
+/// larger (about 2 min at 1.5 GB, 6 min at 4.8 GB), so that saves write
+/// about 13 MB a second at most on average. A save writes the whole
+/// library again however few pipelines were added, under the lock every
+/// load waits for: at 1.5 GB every 20 s on a host of 16 GiB, the file
+/// cache it dirtied went to the same pages the title's streaming and the
+/// paging needed. The save at a session's end is not held back.
+/// `XTP_LIBRARY_SAVE_S=<seconds>`: that long whatever the size (20: as
+/// before).
+fn save_every(bytes: u64) -> std::time::Duration {
+    static ASKED: OnceLock<Option<u64>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("XTP_LIBRARY_SAVE_S")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+    });
+    save_every_for(bytes, asked)
+}
+
+fn save_every_for(bytes: u64, asked: Option<u64>) -> std::time::Duration {
+    const BASE_S: u64 = 20;
+    const BASE_BYTES: u64 = 256 << 20;
+    std::time::Duration::from_secs(
+        asked.unwrap_or_else(|| (BASE_S * bytes / BASE_BYTES).max(BASE_S)),
+    )
 }
 
 /// Writes `library` into `place` if pipelines were added to it, then runs
@@ -1681,7 +1790,9 @@ fn write_library(
         let (mapped, added, names) = {
             // Alone: no store between the size and the bytes, nor between
             // the bytes and the names they hold.
+            let asked = std::time::Instant::now();
             let l = library.write().unwrap_or_else(|e| e.into_inner());
+            SAVE_STEPS[0].store(asked.elapsed().as_micros() as u64, Ordering::Relaxed);
             let added = l.added.load(Ordering::Relaxed);
             if added == 0 {
                 // The file holds what the library holds: the names learned
@@ -1698,12 +1809,16 @@ fn write_library(
             }
             l.names_changed.store(false, Ordering::Relaxed);
             let names = l.names().clone();
+            let began = std::time::Instant::now();
             let file = LibraryFile::serialize(&tmp, &l.library);
+            SAVE_STEPS[1].store(began.elapsed().as_micros() as u64, Ordering::Relaxed);
             note_blob_touched(&l._blob);
             (file?, added, names)
         };
         let size = mapped.size;
+        let began = std::time::Instant::now();
         mapped.flush()?;
+        SAVE_STEPS[2].store(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         // SAFETY: the view holds `size` bytes the library wrote, and lives
         // until `mapped` is dropped below.
         let file =
@@ -1933,6 +2048,47 @@ mod tests {
     /// Generation [`ID`]'s files in `dir`.
     fn place(dir: &Path) -> Place {
         Place::of(dir, ID)
+    }
+
+    /// Saves wait 20 s up to 256 MiB of library, longer the larger it is;
+    /// a time asked for holds whatever the size.
+    #[test]
+    fn saves_wait_longer_for_larger_libraries() {
+        let s = |bytes: u64, asked| save_every_for(bytes, asked).as_secs();
+        assert_eq!(s(0, None), 20);
+        assert_eq!(s(256 << 20, None), 20);
+        assert_eq!(s(1_630_843_712, None), 121);
+        assert_eq!(s(4_780_000_000, None), 356);
+        assert_eq!(s(4_780_000_000, Some(20)), 20);
+    }
+
+    /// Half-written library files of ended processes go; this process's,
+    /// a running one's and the others stay.
+    #[test]
+    fn half_written_files_of_ended_processes_are_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        // Process ids are multiples of 4: an odd one never runs. 4 is the
+        // system's, which runs.
+        let ended = format!("host-pipelines-{ID}.4294967293.tmp");
+        let ours = format!("host-pipelines-{ID}.{}.tmp", std::process::id());
+        let running = format!("host-pipelines-{ID}.4.tmp");
+        let kept = [
+            ours.as_str(),
+            running.as_str(),
+            "host-pipelines-0123456789abcdef.bin",
+            "host-pipelines.tmp",
+            "other.4294967293.tmp",
+        ];
+        for name in kept.iter().chain([&ended.as_str()]) {
+            std::fs::write(dir.path().join(name), b"bytes").unwrap();
+        }
+        assert_eq!(orphan_pid(&ended), Some(4_294_967_293));
+        assert_eq!(orphan_pid("host-pipelines-xyz.12.tmp"), None);
+        sweep_orphans(dir.path());
+        assert!(!dir.path().join(&ended).exists());
+        for name in kept {
+            assert!(dir.path().join(name).exists(), "{name}");
+        }
     }
 
     #[test]
