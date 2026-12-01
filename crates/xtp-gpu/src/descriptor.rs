@@ -2674,6 +2674,16 @@ impl TestHeap {
         Self::made(VIEWS_KIND, count)
     }
 
+    /// A heap of `count` view slots whose host heap has no runtime stride
+    /// table (as with `XTP_STRIDE_TABLE=0`).
+    pub(crate) fn views_without_stride_table(count: u32) -> TestHeap {
+        let h = Self::made(VIEWS_KIND, count);
+        let _ = heap(h.0)
+            .host
+            .set(host::HostHeap::new_with(false, count, false));
+        h
+    }
+
     /// A heap of `count` sampler slots, made as the title makes one.
     pub(crate) fn samplers(count: u32) -> TestHeap {
         Self::made(SAMPLERS, count)

@@ -1301,7 +1301,11 @@ impl<'a> Lower<'a> {
             RawView::Table(e) => {
                 let raw = self.s.m.cmp(c, pred::EQ, e.stride, zero);
                 if let Some(so) = a.scalar {
-                    let so = self.s.m.select(c, raw, so, zero);
+                    let so = if a.index.is_some() {
+                        self.s.m.select(c, raw, so, zero)
+                    } else {
+                        so
+                    };
                     checked_offset = self.raw_add(a.within, so, &mut valid);
                 }
                 let four = self.s.m.i32(4);

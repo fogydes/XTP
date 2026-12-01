@@ -1144,3 +1144,117 @@ fn nested_joins_read_a_remapped_table_inside_its_own_slots() {
         );
     }
 }
+
+/// An unindexed buffer load and store (`offen`, no `idxen`) with a non-zero
+/// scalar offset (`soffset`): through the runtime stride table, the scalar
+/// offset is included in the byte-range check against the whole view
+/// (`count * stride`) for structured views as well as raw views. In-bounds
+/// scalar offsets read and write the expected dword; out-of-bounds scalar
+/// offsets read 0 and drop stores, even when the VGPR offset itself is 0.
+#[test]
+fn unindexed_scalar_offset_checks_structured_bounds_through_table() {
+    // Loads dword at (v1 = s1) + (soffset = s0) of slot 0, stores at (v5 = 0)
+    // + (soffset = s2) of slot 1.
+    let words: &[u32] = &[
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0x7E02_0201, // v_mov_b32 v1, s1
+        0xE030_1000,
+        0x0002_0201, // buffer_load_dword v2, v1, s[8:11], s0 offen
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0xE070_1000,
+        0x0203_0205, // buffer_store_dword v2, v5, s[12:15], s2 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let cs = shader(words, 8, ONE_THREAD);
+    let data: Vec<u32> = (100..164).collect();
+    // Source: 2 elements of 16 bytes (32 bytes) inside a larger 64-dword
+    // raw view, so only the table's range check prevents reading bytes >= 32.
+    let src_entry = StrideEntry {
+        stride: 16,
+        raw_slot: Some(0),
+        bias: 0,
+        count: 2,
+    };
+    // Destination: 2 elements of 16 bytes (32 bytes) inside a 16-dword UAV.
+    let dst_entry = StrideEntry {
+        stride: 16,
+        raw_slot: Some(1),
+        bias: 0,
+        count: 2,
+    };
+    let views = [
+        View::Buffer {
+            data: &data,
+            stride: Stride::Raw,
+        },
+        View::RawUav(16),
+    ];
+    let (_one, hosts) = hosts();
+    for (name, host) in &hosts {
+        // In bounds: soffset 16 + voffset 8 = byte 24 (dword 6), stored at 16 (dword 4).
+        let out = run(
+            host,
+            &cs,
+            [16, 8, 16, 0],
+            &views,
+            &[src_entry, dst_entry],
+            1,
+        );
+        assert_eq!(out[0][4], data[6], "in-bounds soffset on {name}");
+        // Load soffset out of bounds (byte 32 >= 32, even though raw view has 64 dwords): reads 0.
+        let out = run(host, &cs, [32, 0, 0, 0], &views, &[src_entry, dst_entry], 1);
+        assert_eq!(out[0][0], 0, "out-of-bounds load soffset on {name}");
+        // Store soffset out of bounds (byte 32 >= 32, even though raw UAV has 16 dwords): dropped.
+        let out = run(host, &cs, [0, 4, 32, 0], &views, &[src_entry, dst_entry], 1);
+        assert!(
+            out[0].iter().all(|&w| w == 0),
+            "out-of-bounds store soffset on {name}: {:?}",
+            out[0]
+        );
+    }
+}
+
+/// A raw view (`stride == 0`) with a non-zero `bias` (as the host creates in
+/// the alias pool for raw buffer views starting off 16 bytes): loads and
+/// stores shift by `bias` and stop at `count` dwords.
+#[test]
+fn raw_view_with_bias_through_table_reads_shifted_window() {
+    let cs = shader(LOAD_BY_OFFSET, 8, ONE_THREAD);
+    let data: Vec<u32> = (100..132).collect();
+    let src_entry = StrideEntry {
+        stride: 0,
+        raw_slot: Some(0),
+        bias: 4,
+        count: 4,
+    };
+    let dst_entry = StrideEntry {
+        stride: 0,
+        raw_slot: Some(1),
+        bias: 8,
+        count: 4,
+    };
+    let views = [
+        View::Buffer {
+            data: &data,
+            stride: Stride::Raw,
+        },
+        View::RawUav(8),
+    ];
+    let (_one, hosts) = hosts();
+    for (name, host) in &hosts {
+        // Offset 4 in src with bias 4 -> dword 2 (102); stored at offset 0 with bias 8 -> dword 2.
+        let out = run(host, &cs, [0, 4, 0, 0], &views, &[src_entry, dst_entry], 1);
+        assert_eq!(
+            out[0][..4],
+            [0, 0, 102, 0],
+            "in-bounds biased raw on {name}"
+        );
+        // Offset 16 is past count (4 dwords = 16 bytes): reads 0.
+        let out = run(host, &cs, [0, 16, 0, 0], &views, &[src_entry, dst_entry], 1);
+        assert_eq!(out[0][2], 0, "past biased raw view on {name}");
+    }
+}

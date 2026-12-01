@@ -411,24 +411,27 @@ pub fn host_target() -> xtp_shader::emit::Target {
 /// Whether host view heaps keep a runtime stride table, so that shaders
 /// reading a buffer by element without a stride known at translation
 /// translate ([`xtp_shader::emit::Target::stride_table`]; VIctory #193 and
-/// #704): `XTP_STRIDE_TABLE=1`. Off by default until a Series S session
-/// shows it runs without a device removal (no upstream run did: a
-/// `DEVICE_HUNG` after 111 s, zeros on NVIDIA with #193 alone). Read once.
+/// #704): on by default, `XTP_STRIDE_TABLE=0` turns it off. Read once.
 /// With it, each view heap holds a table of 8 bytes per slot in upload
 /// memory and 2^16 more slots for raw views (`descriptor::host`).
-#[cfg(windows)]
 pub fn stride_table_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("XTP_STRIDE_TABLE").is_ok_and(|v| v == "1");
-        if on {
+        let on = parse_stride_table(std::env::var("XTP_STRIDE_TABLE").ok().as_deref());
+        if !on {
             tracing::warn!(
-                "XTP_STRIDE_TABLE=1: buffers read by element of unknown stride translate, \
-                 through a runtime stride table in each view heap (experimental)"
+                "XTP_STRIDE_TABLE=0: runtime stride table off; buffers read by element of \
+                 unknown stride are refused"
             );
         }
         on
     })
+}
+
+/// Whether `XTP_STRIDE_TABLE`'s value leaves [`stride_table_on`] on: anything
+/// other than `0` (unset included). Pure, for testing.
+fn parse_stride_table(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
 }
 
 /// Whether a draw or dispatch whose shaders pick buffer slots of the view
@@ -786,6 +789,17 @@ mod tests {
         for bad in ["64-32", "33", "2-4", "256", "wide", ""] {
             assert_eq!(target_of(Some((32, 32)), Some(bad)), Err(bad.to_owned()));
         }
+    }
+
+    /// `XTP_STRIDE_TABLE` is on by default; only `0` turns it off.
+    #[test]
+    fn stride_table_is_on_by_default_and_disabled_by_zero() {
+        assert!(parse_stride_table(None));
+        assert!(parse_stride_table(Some("")));
+        assert!(parse_stride_table(Some("1")));
+        assert!(parse_stride_table(Some("yes")));
+        assert!(!parse_stride_table(Some("0")));
+        assert!(!parse_stride_table(Some(" 0 ")));
     }
 
     #[test]

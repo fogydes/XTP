@@ -1,10 +1,13 @@
 # Stride table and run-time buffer views
 
-**Keep both switches opt-in.** On the L4 after round 4b, table only lost
-the D3D12 device 35 s into gameplay. The off control also lost the device.
-With both enabled, a median frame took 8.03 s, including 4.15 s copying
-12.12 GB of buffers. The title then crashed. Earlier PC captures showed
-that the two switches together can recover geometry.
+**`XTP_STRIDE_TABLE` is now on by default (`XTP_STRIDE_TABLE=0` turns it off);
+keep `XTP_RUN_TIME_VIEWS` opt-in.** In round 4b on the L4 below, the table
+alone stayed below 8,192 of 65,536 raw-view slots and did not add refresh
+overhead compared to the off control (2,419 vs 3,596 refresh steps/frame,
+0.030 vs 0.051 GB/frame), though both table-only and the off control lost the
+D3D12 device. With both enabled (`XTP_RUN_TIME_VIEWS=1`), a median frame took
+8.03 s, including 4.15 s copying 12.12 GB of buffers. The title then crashed.
+Earlier PC captures showed that the two switches together can recover geometry.
 
 ## Round 4b on the L4
 

@@ -392,11 +392,18 @@ pub fn run(
     host_lanes: Option<(u32, u32)>,
 ) -> Result<()> {
     let path = pack_path(pack)?;
-    let target = host_lanes.map_or(emit::Target::ANY, |(lanes_min, lanes_max)| emit::Target {
-        lanes_min,
-        lanes_max,
-        stride_table: false,
-    });
+    let stride_table = xtp_gpu::device::stride_table_on();
+    let target = match host_lanes {
+        Some((lanes_min, lanes_max)) => emit::Target {
+            lanes_min,
+            lanes_max,
+            stride_table,
+        },
+        None => emit::Target {
+            stride_table,
+            ..emit::Target::ANY
+        },
+    };
     if let Some(out) = &json {
         // Names of the title's programs stay out of the repository.
         xtp_core::ensure_outside_repo(out)?;
@@ -753,7 +760,9 @@ pub(crate) fn report(s: &Survey, path: &str) -> String {
         s.records.len(),
         s.hash
     );
-    if s.target != emit::Target::ANY {
+    if (s.target.lanes_min, s.target.lanes_max)
+        != (emit::Target::ANY.lanes_min, emit::Target::ANY.lanes_max)
+    {
         let _ = writeln!(
             o,
             "host waves   {}-{} lanes",
@@ -981,7 +990,9 @@ pub(crate) fn to_json(s: &Survey) -> String {
     let _ = writeln!(o, "{{");
     let _ = writeln!(o, "  \"format\": \"xtp-shader-survey 1\",");
     // Only when asked, so that a survey for any host keeps its bytes.
-    if s.target != emit::Target::ANY {
+    let constrained_lanes = (s.target.lanes_min, s.target.lanes_max)
+        != (emit::Target::ANY.lanes_min, emit::Target::ANY.lanes_max);
+    if constrained_lanes {
         let _ = writeln!(
             o,
             "  \"host_lanes\": \"{}-{}\",",
@@ -1080,7 +1091,7 @@ pub(crate) fn to_json(s: &Survey) -> String {
                     };
                     // With --host-lanes only, as the header's `host_lanes`.
                     let wave = match wave {
-                        Some(w) if s.target != emit::Target::ANY => format!(", \"wave\": {w}"),
+                        Some(w) if constrained_lanes => format!(", \"wave\": {w}"),
                         _ => String::new(),
                     };
                     format!("\"outcome\": \"translated\", \"output\": \"{output}\"{wave}{check}")

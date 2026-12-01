@@ -2313,7 +2313,7 @@ impl State {
     /// the list keeps the table, and its recording holds the raw views the
     /// table names ([`crate::descriptor::host::StrideHold`]) until its
     /// submissions have run. Why not if that heap has no table (no view
-    /// heap of the title's, or `XTP_STRIDE_TABLE` off): the draw or
+    /// heap of the title's, or `XTP_STRIDE_TABLE=0`): the draw or
     /// dispatch is dropped, as VIctory #193's head (`f99b792`) does, where
     /// #704 still logged and ran with the table unbound.
     fn stride_table(&mut self, list: &HostList) -> Result<u64, &'static str> {
@@ -5641,8 +5641,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     /// A shader that reads the runtime stride table is dropped where the
     /// view heap set on the list has none (XTP's own heap, or a title heap
-    /// made with `XTP_STRIDE_TABLE` off, as in tests): no root SRV of
-    /// another buffer, or none at all, is bound in its place.
+    /// made with `XTP_STRIDE_TABLE=0`): no root SRV of another buffer, or
+    /// none at all, is bound in its place. A default title view heap has one.
     #[test]
     fn a_missing_stride_table_drops_the_draw() {
         let test = "draw::tests::a_missing_stride_table_drops_the_draw";
@@ -5657,12 +5657,18 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert_eq!(own.host_heaps[0], crate::descriptor::OWN_VIEW_HEAP);
         assert!(own.stride_table(l).is_err());
         // A title heap whose host heap has no table.
-        let heap = crate::descriptor::TestHeap::views(4);
+        let heap = crate::descriptor::TestHeap::views_without_stride_table(4);
         let mut titled = state(heap.0);
         heaps(&mut titled, l);
         assert_eq!(titled.host_heaps[0], heap.0 as usize);
         assert!(titled.stride_table(l).is_err());
         assert!(titled.own.strides.is_empty(), "nothing held");
+        // A default title view heap has a stride table.
+        let default_heap = crate::descriptor::TestHeap::views(4);
+        let mut with_table = state(default_heap.0);
+        heaps(&mut with_table, l);
+        assert!(with_table.stride_table(l).is_ok());
+        assert_eq!(with_table.own.strides.len(), 1, "table held");
     }
 
     /// A compute program whose two thread groups each load a heap slot from

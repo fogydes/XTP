@@ -67,7 +67,7 @@ pub(crate) struct HostHeap {
     /// first use, kept for the heap's life).
     null_raw: Mutex<Option<u32>>,
     /// The runtime stride table and the raw views it names, in a view heap
-    /// of title slots with `XTP_STRIDE_TABLE=1`
+    /// of title slots unless `XTP_STRIDE_TABLE=0`
     /// ([`crate::device::stride_table_on`]); shared with [`FENCED`], which
     /// gives retired raw views back when the GPU fence reaches them.
     strides: Option<Arc<Strides>>,
@@ -608,25 +608,28 @@ impl Strides {
     }
 
     /// Slot `index`'s entry for view `v`, read through raw view `pool` of
-    /// its window `window` of elements of `element` bytes.
+    /// its window `window` of elements of `element` bytes (`0` for a raw view
+    /// starting off 16 bytes, whose stride is 0 and count is in dwords).
     fn entry(&self, v: &Viewed, window: RawWindow, element: u32, pool: u32) -> StrideEntry {
+        let stride = if v.raw { 0 } else { element };
         StrideEntry {
-            stride: element,
+            stride,
             raw_slot: Some(self.alias_base + pool),
             bias: window.bias,
-            count: (v.len / v.element).min(u64::from(window.elements(element))) as u32,
+            count: (v.len / v.element).min(u64::from(window.elements(stride))) as u32,
         }
     }
 
-    /// Slot `index`'s entry for buffer view `v`. A raw view is read in its
-    /// own slot; a structured or typed one through a raw view of the same
-    /// bytes in the pool: the one other slots name for that window, or one
-    /// made before the entry names it. A slot whose view changes window
-    /// names another raw view, and the old one retires once no slot names
-    /// it, until the GPU has run what may read it ([`Aliases`]); one whose
-    /// window stays keeps its raw view, untouched.
+    /// Slot `index`'s entry for buffer view `v`. A raw view starting on 16
+    /// bytes is read in its own slot; a raw view off 16 bytes or a structured
+    /// or typed one through a raw view of the same bytes in the pool: the one
+    /// other slots name for that window, or one made before the entry names
+    /// it. A slot whose view changes window names another raw view, and the
+    /// old one retires once no slot names it, until the GPU has run what may
+    /// read it ([`Aliases`]); one whose window stays keeps its raw view,
+    /// untouched.
     fn name(&self, a: &mut Aliases, index: u32, v: &Viewed) -> Noted {
-        if v.raw {
+        if v.raw && v.start.is_multiple_of(16) {
             self.set_entry(
                 index,
                 StrideEntry {
@@ -2367,7 +2370,7 @@ pub(crate) const MAX_RAW_VIEW_BYTES: u64 = 4 << D3D12_REQ_BUFFER_RESOURCE_TEXEL_
 
 impl HostHeap {
     /// A host heap for a title heap of `count` slots; view heaps get a
-    /// runtime stride table with `XTP_STRIDE_TABLE=1`.
+    /// runtime stride table unless `XTP_STRIDE_TABLE=0`.
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         Self::new_with(sampler, count, crate::device::stride_table_on())
     }
@@ -5411,6 +5414,7 @@ fn off_element_view(
     copy: &Arc<Shadow>,
     origin: u64,
     (start, elements, element): (u64, u32, u64),
+    raw: bool,
     unordered: bool,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     viewed: Option<&mut Option<Viewed>>,
@@ -5427,7 +5431,7 @@ fn off_element_view(
             start,
             len,
             element,
-            raw: false,
+            raw,
             unordered,
         });
     }
@@ -5497,18 +5501,9 @@ fn fit_view(
         return None;
     }
     if raw && !first.is_multiple_of(4) {
-        // shortcut: the host wants raw views on 16 bytes; such a view is
-        // made as before, counted (fxceless's VIctory fork's buffer_view_ok
-        // refuses it).
-        static OFF: AtomicU64 = AtomicU64::new(0);
-        let n = OFF.fetch_add(1, Ordering::Relaxed) + 1;
-        if n.is_power_of_two() {
-            tracing::warn!(
-                count = n,
-                first,
-                "a raw buffer view off 16 bytes of its host copy"
-            );
-        }
+        // Callers route raw views off 16 bytes to `off_element_view` (null in
+        // the slot, 16-byte-aligned with a bias in the stride table).
+        return None;
     }
     let typeless = crate::resource::family_members(format).is_some();
     if stride == 0 && !raw && typeless {
@@ -5594,6 +5589,7 @@ fn buffer_srv(
     let offset = shadow.offset(address);
     // The title address of the copy's first byte.
     let origin = address - offset;
+    let raw = buffer.StructureByteStride == 0 && buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     if element == 0 || offset % element != 0 {
         let start = offset.checked_add(buffer.FirstElement.checked_mul(element)?)?;
         let elements = buffer.NumElements;
@@ -5601,13 +5597,25 @@ fn buffer_srv(
             &shadow,
             origin,
             (start, elements, element),
+            raw,
             false,
             at,
             viewed,
         );
     }
     buffer.FirstElement = buffer.FirstElement.checked_add(offset / element)?;
-    let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    if raw && !buffer.FirstElement.is_multiple_of(4) {
+        let start = buffer.FirstElement.checked_mul(element)?;
+        return off_element_view(
+            &shadow,
+            origin,
+            (start, buffer.NumElements, element),
+            true,
+            false,
+            at,
+            viewed,
+        );
+    }
     let shape = (buffer.StructureByteStride, format, raw);
     fit_view(
         &shadow.buffer,
@@ -5739,6 +5747,7 @@ fn buffer_uav(
     let offset = shadow.offset(address);
     // The title address of the copy's first byte.
     let origin = address - offset;
+    let raw = buffer.StructureByteStride == 0 && buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
     if element == 0 || offset % element != 0 {
         let start = offset.checked_add(buffer.FirstElement.checked_mul(element)?)?;
         let elements = buffer.NumElements;
@@ -5746,6 +5755,7 @@ fn buffer_uav(
             &shadow,
             origin,
             (start, elements, element),
+            raw,
             true,
             at,
             viewed,
@@ -5753,7 +5763,18 @@ fn buffer_uav(
     }
     buffer.FirstElement = buffer.FirstElement.checked_add(offset / element)?;
     buffer.CounterOffsetInBytes = 0;
-    let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+    if raw && !buffer.FirstElement.is_multiple_of(4) {
+        let start = buffer.FirstElement.checked_mul(element)?;
+        return off_element_view(
+            &shadow,
+            origin,
+            (start, buffer.NumElements, element),
+            true,
+            true,
+            at,
+            viewed,
+        );
+    }
     let shape = (buffer.StructureByteStride, format, raw);
     fit_view(
         &shadow.buffer,
@@ -6457,6 +6478,7 @@ mod tests {
             origin,
             (20, 4, 12),
             false,
+            false,
             heap.cpu(3),
             Some(&mut viewed),
         );
@@ -6474,6 +6496,7 @@ mod tests {
             origin,
             (width - 28, 4, 12),
             false,
+            false,
             heap.cpu(4),
             Some(&mut viewed),
         );
@@ -6484,6 +6507,7 @@ mod tests {
             &copy,
             origin,
             (22, 4, 12),
+            false,
             false,
             heap.cpu(5),
             Some(&mut viewed),
@@ -7616,8 +7640,8 @@ mod tests {
         let Some(_gpu) = crate::testgpu::device(test) else {
             return;
         };
-        let heap = HostHeap::new_with(false, 8, true).expect("a host view heap");
-        let none = HostHeap::new(false, 8).expect("a host view heap");
+        let heap = HostHeap::new(false, 8).expect("a host view heap");
+        let none = HostHeap::new_with(false, 8, false).expect("a host view heap");
         assert!(heap.stride_table().is_some() && none.stride_table().is_none());
         let buffer = TitleBuffer::new(1 << 12);
         let pool = heap.alias_base();
@@ -10184,5 +10208,76 @@ void main() {
         assert!(host.mirror(1, at(1), true).is_none());
         assert_eq!(host.made_key(1), 0);
         crate::object::slot::<Release>(tex_a, 0x10)(tex_a);
+    }
+
+    /// A raw buffer view starting off 16 bytes (a multiple of 4, not 16)
+    /// cannot be created directly as a D3D12 raw view without violating
+    /// `D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT`: the host leaves the slot null and
+    /// gives the stride table a 16-byte-aligned raw view in the alias pool
+    /// with `stride == 0` and `bias == start % 16`. Updating the same slot to
+    /// a different stride or to null updates the entry immediately.
+    #[test]
+    fn raw_views_off_16_bytes_and_stride_updates_run_through_the_table() {
+        use crate::testgpu::TitleBuffer;
+        let test = "descriptor::host::tests::raw_views_off_16_bytes_and_stride_updates_run_through_the_table";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let heap = HostHeap::new(false, 8).expect("a host view heap");
+        let pool = heap.alias_base();
+        let cs = unknown_stride_program();
+        let pipeline = table_pipeline(&host.device, &cs);
+        let (src, dst) = (TitleBuffer::new(1 << 12), TitleBuffer::new(1 << 12));
+        src.set_words(|i| 200 + i as u32);
+        let data = src.words();
+        // Raw SRV and UAV starting at FirstElement = 1 (byte 4, off 16 bytes).
+        assert!(
+            !heap.make_at(0, &buffer_view(false, &src, RAW, (1, 16))),
+            "slot itself stays null off 16 bytes"
+        );
+        assert!(
+            !heap.make_at(1, &buffer_view(true, &dst, RAW, (1, 16))),
+            "UAV slot stays null off 16 bytes"
+        );
+        let e0 = heap.entry(0);
+        let e1 = heap.entry(1);
+        assert_eq!(
+            (e0.stride, e0.raw_slot, e0.bias, e0.count),
+            (0, Some(pool), 4, 16)
+        );
+        assert_eq!(
+            (e1.stride, e1.raw_slot, e1.bias, e1.count),
+            (0, Some(pool + 1), 4, 16)
+        );
+        // Run the program: for raw views (stride 0), loads byte 4 (data[2]),
+        // stores at byte 8 (dst[3]), and adds 10 twice at byte 0 (dst[1]).
+        dst.set_words(|_| 0);
+        let out = run_table_program(&heap, &pipeline, &cs, (&src, &dst), 0, Reads::Whole);
+        assert_eq!(out[..5], [0, 20, 0, data[2], 0]);
+        // Rebind the same slots with a 16-byte structured stride, then 12-byte
+        // structured stride: the program sees each new stride immediately.
+        assert!(heap.make_at(0, &buffer_view(false, &src, structured(16), (0, 16))));
+        assert!(heap.make_at(1, &buffer_view(true, &dst, structured(16), (0, 16))));
+        assert_eq!(heap.entry(0).stride, 16);
+        dst.set_words(|_| 0);
+        let out = run_table_program(&heap, &pipeline, &cs, (&src, &dst), 0, Reads::Whole);
+        assert_eq!((out[6], out[8]), (data[9], 20), "stride 16");
+        // Same byte range (64 bytes), updated to stride 12 (count 5, 60 bytes):
+        assert!(heap.make_at(0, &buffer_view(false, &src, structured(12), (0, 5))));
+        assert!(heap.make_at(1, &buffer_view(true, &dst, structured(12), (0, 5))));
+        assert_eq!(heap.entry(0).stride, 12);
+        dst.set_words(|_| 0);
+        let out = run_table_program(&heap, &pipeline, &cs, (&src, &dst), 0, Reads::Whole);
+        // [2, 4] of 12-byte elements = byte 28 (dword 7); [1, 8] = byte 20 (dword 5); [2, 0] = byte 24 (dword 6).
+        assert_eq!((out[5], out[6]), (data[7], 20), "stride 12");
+        // Clear slot 0 to null: load reads 0 while store/atomic on slot 1 still run.
+        heap.make_null(0);
+        assert_eq!(heap.entry(0), StrideEntry::NONE);
+        dst.set_words(|_| 0);
+        let out = run_table_program(&heap, &pipeline, &cs, (&src, &dst), 0, Reads::Whole);
+        assert_eq!((out[5], out[6]), (0, 20), "cleared slot reads 0");
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 }
