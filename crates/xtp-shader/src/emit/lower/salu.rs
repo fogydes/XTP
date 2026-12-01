@@ -67,12 +67,41 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let lo = dst_code.and_then(|c| inst.write(Reg::S(c)));
-        // A packed console wave can execute a whole-wave section literally.
-        // Retain the actual dword when it sets EXEC a word at a time: a
-        // ballot of the very mask being defined would depend on itself.
-        if !(self.s.m.paired_lanes() && name == "s_mov_b32")
-            && (inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo))
-        {
+        // Keep single-dword writes as words when EXEC or VCC is then read
+        // with a separately written half. A ballot for that combined mask
+        // would depend on the very dword being defined.
+        //
+        // In a partial wave the scalar bitwise operations can also set bits
+        // with no physical thread to ballot. Compute those words directly.
+        let numeric = self.console_cf
+            && (self.x.native.wave64 && name == "s_mov_b32"
+                || self.has_mask_data
+                    && self.partial_console_wave()
+                    && matches!(
+                        name,
+                        "s_mov_b64"
+                            | "s_cselect_b32"
+                            | "s_cselect_b64"
+                            | "s_not_b32"
+                            | "s_not_b64"
+                            | "s_and_b32"
+                            | "s_and_b64"
+                            | "s_or_b32"
+                            | "s_or_b64"
+                            | "s_xor_b32"
+                            | "s_xor_b64"
+                            | "s_andn2_b32"
+                            | "s_andn2_b64"
+                            | "s_orn2_b32"
+                            | "s_orn2_b64"
+                            | "s_nand_b32"
+                            | "s_nand_b64"
+                            | "s_nor_b32"
+                            | "s_nor_b64"
+                            | "s_xnor_b32"
+                            | "s_xnor_b64"
+                    ));
+        if !numeric && (inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo)) {
             return Err(LANE_MASK);
         }
         if matches!(
@@ -567,6 +596,11 @@ impl<'a> Lower<'a> {
 
     pub(super) fn scc_in(&mut self, inst: &Inst) -> Result<V, Why> {
         let v = inst.read(Reg::Scc).ok_or("an unread SCC")?;
+        if self.x.st.sccs.contains_key(&v)
+            && matches!(self.vals.get(&v), None | Some(Val::Missing(_)))
+        {
+            return self.scc_mask_bit(v);
+        }
         match self.get(v)? {
             Val::Bit(x) => Ok(x),
             _ => Err("SCC without a value"),

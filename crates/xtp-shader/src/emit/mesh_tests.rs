@@ -713,6 +713,93 @@ fn vgpr_index_waterfall_draws_each_lanes_own_value_on_warp() {
     }
 }
 
+#[test]
+fn wave64_mesh_mask_words_follow_console_threads() {
+    let mut p = drawn_mesh();
+    let at = p
+        .code
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .position(|bytes| *bytes == 0x7E14_0C0Du32.to_le_bytes())
+        .expect("first attribute conversion")
+        * 4;
+    let words = [
+        0x7D82_00FFu32,
+        34,          // v_cmp_lt_u32 vcc, 34, v0
+        0xBE8D_0F6A, // s_bcnt1_i32_b32 s13, vcc_lo
+        0xBE87_0F6B, // s_bcnt1_i32_b32 s7, vcc_hi
+        0xBE88_106A, // s_bcnt1_i32_b64 s8, vcc
+        0xBE89_146A, // s_ff1_i32_b64 s9, vcc
+    ];
+    p.code
+        .splice(at..at, words.into_iter().flat_map(u32::to_le_bytes));
+    let Some((target, ops, texels)) = draw_flat(&p, (63, 2)) else {
+        return;
+    };
+    assert!(ops.contains("barrier"), "{target:?}: {ops}");
+    for (n, texel) in texels.iter().enumerate() {
+        let vertex = 2 * (n % 63) + n / 63;
+        let expected = if vertex < 64 {
+            [0.0, 29.0, 29.0, 35.0]
+        } else {
+            [32.0, 32.0, 64.0, 0.0]
+        };
+        assert_eq!(*texel, expected, "vertex {vertex} on {target:?}");
+    }
+}
+
+/// `WavePrefixCountBits` (`v_mbcnt_lo` + `v_mbcnt_hi` on a `vcc` ballot) and
+/// `WaveActiveAnyTrue` (`s_and_b64` + `s_cselect_b32`) in a 128-lane wave64
+/// mesh program, drawn on WARP (4-lane waves): every lane gets its console
+/// wave's prefix count and wave-wide flag.
+#[test]
+fn wave64_mesh_prefix_count_and_mask_scc_follow_console_threads() {
+    let mut p = drawn_mesh();
+    let at = p
+        .code
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .position(|bytes| *bytes == 0x7E14_0C0Du32.to_le_bytes())
+        .expect("first attribute conversion")
+        * 4;
+    // Replace v10..v13 conversions (4 dwords) with prefix count in v10,
+    // total count in v11, and mask-SCC cselect in v12 (v13 = 0).
+    let words = [
+        0x7D82_00FFu32,
+        34,          // v_cmp_lt_u32 vcc, 34, v0 (true for threads > 34)
+        0xD765_000A, // v_mbcnt_lo_u32_b32 v10, vcc_lo, 0
+        0x0001_006A,
+        0xD766_000A, // v_mbcnt_hi_u32_b32 v10, vcc_hi, v10
+        0x0002_146B,
+        0x7E14_0C0A | (1 << 8), // v_cvt_f32_u32 v10, v10 (src0 = v10 = 266 = 0x10A)
+        0xBE87_106A,            // s_bcnt1_i32_b64 s7, vcc
+        0x7E16_0C07,            // v_cvt_f32_u32 v11, s7
+        0x8788_7E6A,            // s_and_b64 s[8:9], vcc, exec
+        0x8509_8081,            // s_cselect_b32 s9, 1, 0
+        0x7E18_0C09,            // v_cvt_f32_u32 v12, s9
+        0x7E1A_0280,            // v_mov_b32 v13, 0
+    ];
+    p.code
+        .splice(at..at + 16, words.into_iter().flat_map(u32::to_le_bytes));
+    let Some((target, ops, texels)) = draw_flat(&p, (63, 2)) else {
+        return;
+    };
+    assert!(ops.contains("barrier"), "{target:?}: {ops}");
+    for (n, texel) in texels.iter().enumerate() {
+        let vertex = 2 * (n % 63) + n / 63;
+        let expected = if vertex < 64 {
+            let prefix = vertex.saturating_sub(35) as f32;
+            [prefix, 29.0, 1.0, 0.0]
+        } else {
+            let prefix = (vertex - 64) as f32;
+            [prefix, 64.0, 1.0, 0.0]
+        };
+        assert_eq!(*texel, expected, "vertex {vertex} on {target:?}");
+    }
+}
+
 /// The loop limit's drain (`lower/flow.rs`: lanes the limit ends keep
 /// passing group barriers) on mesh programs. Its counts of ended threads
 /// are group-shared memory of their own, which the mesh PSV must count

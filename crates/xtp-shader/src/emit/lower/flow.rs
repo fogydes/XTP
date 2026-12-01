@@ -696,11 +696,17 @@ impl<'a> Lower<'a> {
                     EXEC
                 };
                 let lo = inst.read(Reg::S(reg)).ok_or("a branch's mask")?;
-                let &m = self
+                let hi = self
+                    .x
+                    .native
+                    .wave64
+                    .then(|| inst.read(Reg::S(reg + 1)))
+                    .flatten();
+                let m = self
                     .x
                     .st
-                    .masks
-                    .get(&lo)
+                    .mask_bits(lo, hi)
+                    .or_else(|| self.x.st.other_mask_bits(lo, hi))
                     .ok_or("a branch on an untracked mask")?;
                 (self.any_lane(m)?, name.ends_with("nz"))
             }
@@ -725,20 +731,13 @@ impl<'a> Lower<'a> {
         if let Some(&Val::Bit(x)) = self.vals.get(&v) {
             return Ok(x);
         }
-        let &(mask, negated) = self
-            .x
-            .st
-            .sccs
-            .get(&v)
-            .ok_or("an SCC the emitter did not compute")?;
-        // (A compare either way, no `xor` of one: see `branch_term`.)
-        let c = self.cur;
-        let bit = self.boolean(mask, c)?;
-        let (lo, hi) = self.console_ballot(c, bit);
-        let or = self.s.m.bin(c, Bin::Or, lo, hi);
-        let z = self.s.m.i32(0);
-        let p = if negated { pred::EQ } else { pred::NE };
-        Ok(self.s.m.cmp(c, p, or, z))
+        if self.x.st.sccs.contains_key(&v) {
+            return self.scc_mask_bit(v);
+        }
+        if let Some(&Val::Missing(why)) = self.vals.get(&v) {
+            return Err(why);
+        }
+        Err("an SCC the emitter did not compute")
     }
 
     /// A forward edge into loop header `to` (from DXIL block `via`) starts
@@ -1115,7 +1114,28 @@ impl<'a> Lower<'a> {
             self.s.m.set_phi(phi, incoming);
         }
         // The halves' exchanges would add barriers no block counts.
-        debug_assert!(self.drain.on != Some(true) || self.xchg.is_none());
+        // Mesh ballots are emitted only before loops, where their barriers
+        // cannot affect the drain. Mesh first-lane exchanges disable it.
+        debug_assert!(self.drain.on != Some(true) || self.xchg.is_none() || self.s.mesh.is_some());
+        while let Some((v, b, key)) = self.pending_masks.pop() {
+            let offset = p.blocks[b].offset;
+            let args = self
+                .x
+                .st
+                .mask_joins
+                .get(&key)
+                .ok_or_else(|| unsupported(offset, "a lane-mask join of an untracked mask"))?;
+            let mut incoming = Vec::new();
+            for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                let Some(qb) = self.tail[q] else { continue };
+                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                let x = self
+                    .boolean(args[n], qb)
+                    .map_err(|w| unsupported(offset, w))?;
+                incoming.push((x, qb));
+            }
+            self.s.m.set_phi(v, incoming);
+        }
         // A phi that only another read phi consumes is live too. Without this, a value with no DXIL form that
         // reaches a read through two joins is taken for dead at the first join and replaced by zero below, and the
         // lowering accepts what it refuses when the same value is read directly.
@@ -1219,16 +1239,41 @@ impl<'a> Lower<'a> {
                         self.s.m.undef(self.s.t.i32)
                     }
                     (Some(Val::Missing(super::mask::LANE_MASK)), false)
-                        if self.x.console_cf
-                            && self.emitted_double_count
-                            && self.read_phis.contains(&phi.value)
+                        if read
+                            && matches!(
+                                self.mask_data,
+                                super::mask::MaskData::Console | super::mask::MaskData::Mesh
+                            )
                             && !self.bad.contains_key(&arg)
-                            && (self.x.st.masks.contains_key(&arg)
-                                || self.x.st.highs.contains_key(&arg)) =>
+                            && (st.masks.contains_key(&arg) || st.highs.contains_key(&arg)) =>
                     {
-                        // Le vote doit être émis à la définition du masque,
-                        // avant de résoudre les jonctions dont il dépend.
+                        // Place the ballot at its definition on the next
+                        // pass, where it sees all original participants.
                         return Err(Stop::Retry(arg, super::mask::LANE_MASK));
+                    }
+                    // SCC of a mask operation joined with a scalar SCC: in the
+                    // console flow (or across a uniform branch) the wave-wide
+                    // mask condition is exact; across a per-lane skip in
+                    // compute, retry in the console flow so the wave skips
+                    // together.
+                    (Some(Val::Missing(super::mask::LANE_MASK)) | None, true)
+                        if read && st.sccs.contains_key(&arg) =>
+                    {
+                        let per_lane = !self.console_cf
+                            && matches!(st.exits[q], LaneExit::Branch { when, .. }
+                                if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))));
+                        if per_lane {
+                            let why = if self.console_flow_runs() && !self.x.per_lane_only {
+                                super::CONSOLE_FLOW
+                            } else {
+                                super::mask::LANE_MASK
+                            };
+                            return Err(Stop::Retry(phi.value, why));
+                        }
+                        match self.scc_mask_bit(arg) {
+                            Ok(x) => x,
+                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+                        }
                     }
                     (Some(Val::Missing(why)), _) if self.read_phis.contains(&phi.value) => {
                         return Err(Stop::Retry(phi.value, why));
@@ -1245,26 +1290,6 @@ impl<'a> Lower<'a> {
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
-        }
-        while let Some((v, b, i)) = self.pending_masks.pop() {
-            let phi = &p.blocks[b].phis[i];
-            let offset = p.blocks[b].offset;
-            let mut incoming = Vec::new();
-            for (n, &q) in p.blocks[b].preds.iter().enumerate() {
-                let Some(qb) = self.tail[q] else { continue };
-                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
-                // Console flow: every lane arrives by every edge, so a join
-                // also takes masks that are constants or built from scalars.
-                let arg = &phi.args[n];
-                let others = self.console_cf.then(|| self.x.st.others.get(arg)).flatten();
-                let m =
-                    *self.x.st.masks.get(arg).or(others).ok_or_else(|| {
-                        unsupported(offset, "a lane-mask join of an untracked mask")
-                    })?;
-                let x = self.boolean(m, qb).map_err(|w| unsupported(offset, w))?;
-                incoming.push((x, qb));
-            }
-            self.s.m.set_phi(v, incoming);
         }
         Ok(())
     }
@@ -1547,7 +1572,7 @@ impl<'a> Lower<'a> {
             .bools
             .support(b)
             .into_iter()
-            .any(|a| atom_of(a).is_some_and(|v| tainted.contains(&v)))
+            .any(|a| atom_reads(a, tainted))
     }
 
     /// The atoms that `b` holding as `holds` decides on `path`, which it
@@ -1559,9 +1584,7 @@ impl<'a> Lower<'a> {
         }
         let mut out = Vec::new();
         for atom in atoms {
-            if self.atom_value(atom, path).is_some()
-                || atom_of(atom).is_some_and(|v| path.tainted.contains(&v))
-            {
+            if self.atom_value(atom, path).is_some() || atom_reads(atom, path.tainted) {
                 continue;
             }
             for value in [false, true] {
@@ -1631,7 +1654,7 @@ impl<'a> Lower<'a> {
     /// two constants, or the same comparison of the same values as an atom
     /// known there.
     fn atom_value(&self, atom: Atom, path: &Path) -> Option<bool> {
-        if atom_of(atom).is_some_and(|v| path.tainted.contains(&v)) {
+        if atom_reads(atom, path.tainted) {
             return None;
         }
         if let Some(&(_, v)) = path.known.iter().find(|k| k.0 == atom) {
@@ -1784,13 +1807,12 @@ struct Path<'p> {
     tainted: &'p [Value],
 }
 
-/// The IR value an atom is of, if any.
-fn atom_of(a: Atom) -> Option<Value> {
+/// Whether an atom depends on any of these IR values.
+fn atom_reads(a: Atom, values: &[Value]) -> bool {
     match a {
-        Atom::Lane(v) | Atom::Uniform(v) | Atom::Phi(v) | Atom::Quad(v) | Atom::Opaque(v) => {
-            Some(v)
-        }
-        Atom::Constant(_) => None,
+        Atom::Lane(v) | Atom::Uniform(v) | Atom::Quad(v) => values.contains(&v),
+        Atom::Phi(lo, hi) | Atom::Opaque(lo, hi) => values.contains(&lo) || values.contains(&hi),
+        Atom::Constant(_) => false,
     }
 }
 

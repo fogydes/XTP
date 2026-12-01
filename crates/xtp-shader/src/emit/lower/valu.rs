@@ -700,21 +700,11 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_cndmask_b32" => {
-                let mask = match v.src.get(2) {
-                    Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
-                    _ => None,
-                };
                 // A selector that derives from neither EXEC nor a compare
                 // (a constant, a number built from scalars) is a mask held as
                 // a number. The in-half form cannot test the high word, so
                 // defer the select there and retry only if its result is used.
-                let numeric_mask = self.console_lanes && (!self.split || self.console_cf);
-                let m = mask
-                    .and_then(|m| {
-                        let others = numeric_mask.then(|| self.x.st.others.get(&m));
-                        self.x.st.masks.get(&m).or(others.flatten()).copied()
-                    })
-                    .ok_or(UNTRACKED_SELECT)?;
+                let m = self.lane_operand_bits(inst).ok_or(UNTRACKED_SELECT)?;
                 let cond = self.boolean(m, c)?;
                 if v.abs != 0 || v.neg != 0 {
                     let (a, bb) = (f(self, 0)?, f(self, 1)?);
@@ -733,13 +723,7 @@ impl<'a> Lower<'a> {
                     std::mem::swap(&mut a, &mut bb);
                 }
                 let cin = if name.ends_with("_ci_u32") {
-                    let m = match v.src.get(2) {
-                        Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
-                        _ => None,
-                    };
-                    let m = m
-                        .and_then(|m| self.x.st.masks.get(&m).copied())
-                        .ok_or("a carry-in from an untracked mask")?;
+                    let m = self.lane_operand_bits(inst).ok_or(UNTRACKED_SELECT)?;
                     Some(self.boolean(m, c)?)
                 } else {
                     None

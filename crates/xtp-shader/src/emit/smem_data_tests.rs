@@ -396,28 +396,38 @@ fn pixel(words: &[u32]) -> Result<(), &'static str> {
 const MASK_AS_DATA: &str = "a lane mask read as data";
 
 /// The mask's dword on the edge that skips the arm is no number the
-/// program reads: in a mesh program, where no ballot gives a mask as data,
-/// the join takes an undefined value there, since the lanes that take that
-/// edge have the flag 0 and do not read s3 (`unread_on_edge`). Not in
-/// compute (ballots are exact there), nor where the number is a constant
-/// (the shape of `cond ? ballot : 5`): refused as before.
+/// program reads: in a mesh program where `unread_on_edge` proves the mask
+/// edge is dead, the join takes an undefined value without emitting a mesh
+/// ballot (no group barrier). When the number is a constant or in compute,
+/// `dead_at_join` does not apply and the lowering emits an exact ballot
+/// instead (`barrier` in mesh, `waveActiveBallot` in compute).
 #[test]
 fn a_mask_joined_with_a_computed_number_is_dead_outside_compute() {
     assert_eq!(mesh(&mask_joined_with_a_number(computed(8), &[])), Ok(()));
+    assert!(
+        !super::last_module_summary().contains("barrier"),
+        "dead mesh mask edge should not emit a ballot barrier"
+    );
     let mut andn2 = MBCNT_LO.to_vec();
     andn2.extend(ANDN2_JOIN);
     andn2.push(S_ENDPGM);
     assert_eq!(mesh(&andn2), Ok(()));
-    assert_eq!(
-        mesh(&mask_joined_with_a_number(FIVE, &[])),
-        Err(MASK_AS_DATA)
+    assert!(
+        !super::last_module_summary().contains("barrier"),
+        "dead mesh mask edge should not emit a ballot barrier"
+    );
+    assert_eq!(mesh(&mask_joined_with_a_number(FIVE, &[])), Ok(()));
+    assert!(
+        super::last_module_summary().contains("barrier"),
+        "constant join in mesh materializes an exact mesh ballot"
     );
     // ds_write_b32 v0, v9 (by dword: v0 * 4 first)
     let store = [0x3400_0082, 0xD834_0000, 0x0000_0900];
     for number in [computed(0), FIVE] {
-        assert_eq!(
-            compute(&mask_joined_with_a_number(number, &store)),
-            Err(MASK_AS_DATA)
+        assert_eq!(compute(&mask_joined_with_a_number(number, &store)), Ok(()));
+        assert!(
+            super::last_module_summary().contains("waveActiveBallot"),
+            "compute join materializes an exact ballot"
         );
     }
 }
@@ -425,10 +435,11 @@ fn a_mask_joined_with_a_computed_number_is_dead_outside_compute() {
 /// The counter-example of the review of meshdata: a ballot's high dword in
 /// s3, s3 overwritten with the root constant + 1 under a condition of its
 /// own, then s3 read after the join whatever the lane took. Where the arm
-/// is skipped the ballot's dword reaches the read, so the join cannot take
-/// an undefined value there: the program stops, as a direct read of the
-/// mask does. The same with the condition per lane, and in a wave32 pixel
-/// program (`MaskData::Host`), whose mask is s2.
+/// is skipped the ballot's dword reaches the read, so `dead_at_join` cannot
+/// take an undefined value there: in a mesh program at `Level::Group` it
+/// materializes a mesh ballot (`barrier`), inside a divergent branch it
+/// refuses, and in a wave32 pixel program (`MaskData::Host`) it refuses as
+/// a lane mask read as data.
 #[test]
 fn a_mask_read_after_its_join_with_a_number_stops() {
     let ballot = [
@@ -445,19 +456,34 @@ fn a_mask_read_after_its_join_with_a_number_stops() {
         0x7E12_0203, // the join: v_mov_b32 v9, s3
         S_ENDPGM,
     ];
-    let per_lane = [
-        0x7D88_0083, // v_cmp_gt_u32 vcc, 3, v0
+    let words = [&ballot[..], &uniform[..]].concat();
+    assert_eq!(mesh(&words), Ok(()), "{words:x?}");
+    assert!(
+        super::last_module_summary().contains("barrier"),
+        "live mesh mask edge must materialize a ballot, not undef"
+    );
+    // When the mask itself is defined inside a divergent branch, mesh cannot
+    // ballot it and `dead_at_join` must not replace it with undef either.
+    let divergent_mesh = [
+        MBCNT_LO[0],
+        MBCNT_LO[1],
+        0x7E12_0280, // v_mov_b32 v9, 0
+        0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
         0xBE94_246A, // s_and_saveexec_b64 s[20:21], vcc
-        0xBF88_0001, // s_cbranch_execz -> the join
+        0xBF88_0006, // s_cbranch_execz -> done
+        0x7D88_0085, // v_cmp_gt_u32 vcc, 5, v0
+        0xBE82_046A, // s_mov_b64 s[2:3], vcc
+        0xBF06_8008, // s_cmp_eq_u32 s8, 0
+        0xBF85_0001, // s_cbranch_scc1 -> join
         computed(8),
-        0xBEFE_0414, // the join: s_mov_b64 exec, s[20:21]
-        0x7E12_0203, // v_mov_b32 v9, s3
+        0x7E12_0203, // join: v_mov_b32 v9, s3
+        0xBEFE_0414, // done: s_mov_b64 exec, s[20:21]
         S_ENDPGM,
     ];
-    for arm in [&uniform[..], &per_lane[..]] {
-        let words = [&ballot[..], arm].concat();
-        assert_eq!(mesh(&words), Err(MASK_AS_DATA), "{words:x?}");
-    }
+    assert_eq!(
+        mesh(&divergent_mesh),
+        Err("a numeric mesh mask defined where the group can diverge")
+    );
     let wave32 = [
         MBCNT_LO[0],
         MBCNT_LO[1],
@@ -881,26 +907,115 @@ fn an_unguarded_reused_mask_sgpr_bit_test_stops() {
         translate(&container, &unguarded_ps, Target::ANY).map(|_| ()),
         Err(MASK_AS_DATA)
     );
-    let mut cs_words = reused_mask_bit_test(true);
-    cs_words.push(S_ENDPGM);
-    let guarded_cs = NativeProgram {
+}
+
+/// The compute join of [`reused_mask_bit_test`]'s mask with a number: the
+/// lowering materializes the mask edge's word as an exact ballot at the
+/// mask's definition, so the bit test reads the wave's own EXEC bits where
+/// the mask edge is live, and the number where the number edge is. Drawn on
+/// a hardware adapter: WARP refuses to create a compute pipeline whose DXIL
+/// calls `waveActiveBallot` (any such shader, translated before this change
+/// too), so there the shader is only validated.
+#[test]
+fn a_mask_joined_with_a_number_draws_the_masks_ballot_word_in_compute() {
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        (0x3D << 26 | 0x02 << 18 | 8 << 6 | 2) as u32,
+        125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0x7E12_02FF,
+        1.0f32.to_bits(), // v_mov_b32 v9, 1.0
+        0xBF07_8000,      // s_cmp_lg_u32 s0, 0
+        0x8502_807E,      // s_cselect_b32 s2, exec_lo, 0
+        0xBF85_0001,      // s_cbranch_scc1 -> the bit test
+        0x8102_8001,      // s_add_i32 s2, s1, 0
+        0x8703_FF02,
+        0x0010_0000, // the bit test: s_and_b32 s3, s2, 0x00100000
+        0xBF06_8003, // s_cmp_eq_u32 s3, 0
+        0x7E12_02FF,
+        2.0f32.to_bits(), // v_mov_b32 v9, 2.0
+        0xBF85_0002,      // s_cbranch_scc1 -> the store
+        0x7E12_02FF,
+        4.0f32.to_bits(), // v_mov_b32 v9, 4.0
+        0xE070_0000,
+        0x8002_0900, // the store: buffer_store_dword v9, off, s[8:11], 0
+        S_ENDPGM,
+    ];
+    let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
         float_mode: 0xc0,
         vgprs: 16,
-        layout: vec![RootParam {
-            sgprs: 2,
-            ..constant()
+        layout: vec![
+            RootParam {
+                sgprs: 2,
+                ..constant()
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 0,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 0,
         }],
-        used: Vec::new(),
         io: StageIo::Cs(ComputeIo {
-            rsrc2: 2 << 1,
+            rsrc2: 5 << 1,
             threads: [32, 1, 1],
         }),
-        code: cs_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
-    assert_eq!(
-        translate(&empty(), &guarded_cs, Target::ANY).map(|_| ()),
-        Err(MASK_AS_DATA)
+    let shader = super::translate_program_for(&empty(), &native, Target::ANY)
+        .unwrap_or_else(|(_, e)| panic!("refused: {e}"));
+    assert!(
+        super::last_module_summary().contains("waveActiveBallot"),
+        "{}",
+        super::last_module_summary()
     );
+    validate(&shader);
+    // Take the one-at-a-time lock BEFORE creating the device, like
+    // valu_tests::run_cases does: the GPU-turn gate in host.rs deadlocks if a
+    // thread holds a device turn while waiting for this lock.
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(host) = Host::test_device() else {
+        return;
+    };
+    let (root, pso) = host
+        .compute_pipeline(&shader)
+        .unwrap_or_else(|e| panic!("compute_pipeline failed: {e}"));
+    for (s0, s1, want) in [
+        (0u32, 0x0010_0000u32, 4.0f32),
+        (0, 0, 2.0),
+        (1, 0, 4.0),
+        (1, 0x000F_FFFF, 4.0),
+    ] {
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        ud[0] = s0;
+        ud[1] = s1;
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(4)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("dispatch failed for ({s0}, {s1:#x}): {e}"));
+        assert_eq!(out[0][0], want.to_bits(), "({s0}, {s1:#x})");
+    }
 }

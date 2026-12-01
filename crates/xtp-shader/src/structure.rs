@@ -40,14 +40,14 @@ pub enum Atom {
     Lane(Value),
     /// An SCC value, the same in every lane.
     Uniform(Value),
-    /// A lane mask joined at a block entry, by its low dword's phi.
-    Phi(Value),
+    /// A lane mask joined at a block entry, by both dwords' values.
+    Phi(Value, Value),
     /// `s_wqm` result: some lane of the quad is in the source mask.
     Quad(Value),
     /// A mask the pass cannot see into (loaded, built from scalars, an
-    /// EXEC write it does not follow): the lane's bit of the register pair
-    /// this value is a dword of.
-    Opaque(Value),
+    /// EXEC write it does not follow): the lane's bit of these dwords.
+    /// In wave32 both values name the low word.
+    Opaque(Value, Value),
     /// A constant mask other than all lanes or none.
     Constant(u64),
 }
@@ -388,6 +388,9 @@ pub struct Structured {
     pub masks: HashMap<Value, Bool>,
     /// Exact Wave64 pairs for checking masks at their uses.
     paired_masks: Map<Key, Bool>,
+    other_pairs: Map<Key, Bool>,
+    /// Incoming lane bits in predecessor order, indexed by the joined pair.
+    pub(crate) mask_joins: HashMap<Key, Vec<Bool>>,
     /// Wave64 masks: low dword's value by the high dword's.
     pub highs: HashMap<Value, Value>,
     /// Masks (low dwords) set only in lanes whose EXEC bit is set where
@@ -415,11 +418,6 @@ pub struct Structured {
     /// low dword. What a mask join takes on an edge such a value arrives by:
     /// a loop's exit mask starts as a constant 0 before lanes are added.
     pub others: HashMap<Value, Bool>,
-    /// The high dword read with each low dword of a wave64 mask in
-    /// [`Self::masks`] or [`Self::others`], where the two are different
-    /// values: the halves of a mask held as a number need not come from
-    /// one instruction.
-    pub pairs: HashMap<Value, Value>,
     /// The SCC of each lane-mask operation as the console wave sets it:
     /// whether some lane has the lane bit given, negated where the flag
     /// says. A mask operation's SCC is "the result is not zero" (for
@@ -427,6 +425,11 @@ pub struct Structured {
     /// `s_cmp_eq` of two masks is "no lane differs", `s_cmp_lg` "some lane
     /// does". What the console flow branches on (`s_cbranch_scc*`).
     pub sccs: HashMap<Value, (Bool, bool)>,
+    /// SCC values of [`Self::sccs`] whose tested mask holds only in active
+    /// lanes of EXEC where it is written (not derived from a resolved join),
+    /// so per-lane lowering can evaluate "some lane" directly over the
+    /// lanes present in that block.
+    pub scc_active: HashSet<Value>,
 }
 
 impl Structured {
@@ -436,6 +439,10 @@ impl Structured {
             None => self.masks.get(&low),
         }
         .copied()
+    }
+
+    pub(crate) fn other_mask_bits(&self, low: Value, high: Option<Value>) -> Option<Bool> {
+        self.other_pairs.get(&(low, high.unwrap_or(low))).copied()
     }
 }
 
@@ -470,19 +477,20 @@ pub fn structure_console(program: &Program) -> Result<Structured, ShaderError> {
 fn run(mut l: Lanes) -> Result<Structured, ShaderError> {
     loop {
         let execs = l.masks_in_order();
-        while let Some(key) = l.console_pending.pop() {
-            l.mask(key);
-        }
         let cond = if l.unknowing {
             vec![Bool::TRUE; l.p.blocks.len()]
         } else {
             l.paths()?
         };
-        let wrong = l.wrong_joins(&cond);
-        if wrong.is_empty() {
+        let (wrong, new_derived) = l.wrong_joins(&cond);
+        if l.b.overflow {
+            return Err(TOO_LARGE);
+        }
+        if wrong.is_empty() && new_derived.is_empty() {
             return l.finish(&execs, &cond);
         }
         l.unresolved.extend(wrong);
+        l.derived_phis.extend(new_derived);
         l.reset();
     }
 }
@@ -498,7 +506,8 @@ struct Lanes<'a> {
     /// The console form without what lanes know on entering each block
     /// (see [`structure_console`]).
     unknowing: bool,
-    console_pending: Vec<Key>,
+    mask_joins: HashMap<Key, (usize, bool, Vec<Key>)>,
+    pending_mask_joins: Vec<Key>,
     order: Vec<usize>,
     /// Reverse-postorder index per block.
     index: Vec<usize>,
@@ -510,6 +519,9 @@ struct Lanes<'a> {
     phis: Map<Value, (usize, usize)>,
     /// Mask joins found wrong when resolved to a constant: atoms instead.
     unresolved: HashSet<Value>,
+    /// Join keys whose back edges turned out to derive from EXEC or VALU
+    /// results, carried across resets so their joins stay in `masks`.
+    derived_phis: HashSet<Key>,
     b: Bools,
     /// Masks derived from EXEC and VALU results.
     masks: Map<Key, Bool>,
@@ -520,6 +532,8 @@ struct Lanes<'a> {
     scc_lane: Map<Value, Bool>,
     /// See [`Structured::sccs`].
     scc_wave: Map<Value, (Bool, bool)>,
+    /// See [`Structured::scc_active`].
+    scc_active: HashSet<Value>,
     /// Joins resolved to a constant, to check once all edges are known.
     joins: Vec<Join>,
     /// Per block: what a lane knows on entry, over forward edges only.
@@ -545,9 +559,11 @@ struct Lanes<'a> {
 /// incoming mask held (or failed) on its edge.
 struct Join {
     block: usize,
+    key: Key,
     /// The phi value naming the join.
     id: Value,
     value: bool,
+    derived: bool,
     args: Vec<Key>,
 }
 
@@ -645,18 +661,21 @@ impl<'a> Lanes<'a> {
             p,
             console,
             unknowing: false,
-            console_pending: Vec::new(),
+            mask_joins: HashMap::new(),
+            pending_mask_joins: Vec::new(),
             order,
             index,
             incoming,
             defs,
             phis,
             unresolved: HashSet::new(),
+            derived_phis: HashSet::new(),
             b: Bools::new(),
             masks: Map::default(),
             other: Map::default(),
             scc_lane: Map::default(),
             scc_wave: Map::default(),
+            scc_active: HashSet::new(),
             joins: Vec::new(),
             first: vec![Bool::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
@@ -674,7 +693,10 @@ impl<'a> Lanes<'a> {
         self.other.clear();
         self.scc_lane.clear();
         self.scc_wave.clear();
+        self.scc_active.clear();
         self.joins.clear();
+        self.mask_joins.clear();
+        self.pending_mask_joins.clear();
         self.first.fill(Bool::FALSE);
         self.when.fill(None);
         self.active.clear();
@@ -783,28 +805,62 @@ impl<'a> Lanes<'a> {
         }
     }
 
-    /// Joins whose constant fails on some edge, given what lanes know.
-    fn wrong_joins(&mut self, cond: &[Bool]) -> Vec<Value> {
+    /// Joins whose constant fails on some edge, and joins that need another
+    /// pass because a later edge turned out to derive from EXEC or VALU.
+    fn wrong_joins(&mut self, cond: &[Bool]) -> (Vec<Value>, Vec<Key>) {
         let mut wrong = Vec::new();
-        let mut j = 0;
+        let mut new_derived = Vec::new();
+        let mut seen_derived = HashSet::new();
+        let (mut j, mut pending) = (0, 0);
         // Checking an argument can resolve another join; it is checked too.
-        while j < self.joins.len() {
-            let (block, id, value) = (self.joins[j].block, self.joins[j].id, self.joins[j].value);
+        while j < self.joins.len() || pending < self.pending_mask_joins.len() {
+            while let Some(&key) = self.pending_mask_joins.get(pending) {
+                let (_, was_derived, args) = self.mask_joins[&key].clone();
+                pending += 1;
+                for arg in args {
+                    let (_, d) = self.mask(arg);
+                    if !was_derived
+                        && d
+                        && !self.derived_phis.contains(&key)
+                        && seen_derived.insert(key)
+                    {
+                        new_derived.push(key);
+                    }
+                }
+            }
+            if j == self.joins.len() {
+                break;
+            }
+            let (block, key, id, value, was_derived) = (
+                self.joins[j].block,
+                self.joins[j].key,
+                self.joins[j].id,
+                self.joins[j].value,
+                self.joins[j].derived,
+            );
+            let mut failed = false;
             for (n, a) in self.joins[j].args.clone().into_iter().enumerate() {
                 let (q, taken) = self.incoming[block][n];
                 let e = self.edge(cond[q], q, taken);
-                let mut m = self.mask(a).0;
+                let (mut m, d) = self.mask(a);
+                if !was_derived
+                    && d
+                    && !self.derived_phis.contains(&key)
+                    && seen_derived.insert(key)
+                {
+                    new_derived.push(key);
+                }
                 if !value {
                     m = self.b.not(m);
                 }
-                if !self.b.implies(e, m) {
+                if !failed && !self.b.implies(e, m) {
                     wrong.push(id);
-                    break;
+                    failed = true;
                 }
             }
             j += 1;
         }
-        wrong
+        (wrong, new_derived)
     }
 
     fn finish(
@@ -812,6 +868,26 @@ impl<'a> Lanes<'a> {
         execs: &[Vec<Option<Bool>>],
         cond: &[Bool],
     ) -> Result<Structured, ShaderError> {
+        let mut mask_joins = HashMap::new();
+        while let Some(key) = self.pending_mask_joins.pop() {
+            let (block, _, args) = self.mask_joins.remove(&key).expect("recorded mask join");
+            let incoming = args
+                .into_iter()
+                .enumerate()
+                .map(|(n, arg)| {
+                    let m = self.mask(arg).0;
+                    if self.console {
+                        // A console branch takes the whole wave, regardless
+                        // of what each lane's bit was on the edge.
+                        return m;
+                    }
+                    let (q, taken) = self.incoming[block][n];
+                    let e = self.edge(cond[q], q, taken);
+                    self.b.given(m, e)
+                })
+                .collect();
+            mask_joins.insert(key, incoming);
+        }
         let blocks = &self.p.blocks;
         let b = &mut self.b;
         let guards = blocks
@@ -850,13 +926,18 @@ impl<'a> Lanes<'a> {
         if self.b.overflow {
             return Err(TOO_LARGE);
         }
+        // A pair assembled from independently written words can be used
+        // as a predicate, but its boolean does not replace the words of
+        // an earlier compare or mask operation that wrote a whole pair.
+        let words = self.masks.iter().filter(|&(&(lo, hi), _)| {
+            self.defs.get(&lo) == self.defs.get(&hi)
+                && self.phis.get(&lo).map(|p| p.0) == self.phis.get(&hi).map(|p| p.0)
+        });
         Ok(Structured {
-            masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
-            highs: self
-                .masks
-                .keys()
-                .filter(|(lo, hi)| lo != hi)
-                .map(|&(lo, hi)| (hi, lo))
+            masks: words.clone().map(|(&(lo, _), &m)| (lo, m)).collect(),
+            highs: words
+                .filter(|&(&(lo, hi), _)| lo != hi)
+                .map(|(&(lo, hi), _)| (hi, lo))
                 .collect(),
             active: self.active,
             resolved: self.resolved.iter().map(|k| k.0).collect(),
@@ -865,14 +946,10 @@ impl<'a> Lanes<'a> {
             guards,
             execs: execs.to_vec(),
             others: self.other.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
-            pairs: self
-                .masks
-                .keys()
-                .chain(self.other.keys())
-                .filter(|(lo, hi)| lo != hi)
-                .copied()
-                .collect(),
+            other_pairs: self.other,
+            mask_joins,
             sccs: self.scc_wave.into_iter().collect(),
+            scc_active: self.scc_active,
             paired_masks: if self.p.wave64 {
                 self.masks
             } else {
@@ -940,8 +1017,8 @@ impl<'a> Lanes<'a> {
                 };
                 let derived = exec_write(lo, k.0) || exec_write(hi, k.1);
                 let m = m.unwrap_or_else(|| {
-                    let born = self.born(k.0);
-                    self.b.atom(Atom::Opaque(k.0), born)
+                    let born = self.born(k.0).max(self.born(k.1));
+                    self.b.atom(Atom::Opaque(k.0, k.1), born)
                 });
                 (m, derived)
             }
@@ -981,7 +1058,7 @@ impl<'a> Lanes<'a> {
             .into_iter()
             .flatten()
             .any(|(_, i)| matches!(target.phis[i].reg, Reg::S(c) if c == EXEC || c == EXEC + 1));
-        let mut derived = false;
+        let mut derived = self.derived_phis.contains(&k);
         let mut opaque_data = false;
         // Some mask coming in is one of `Structured::resolved`.
         let mut pinned = false;
@@ -1007,7 +1084,7 @@ impl<'a> Lanes<'a> {
         {
             self.mixed_data.insert(k);
             let born = self.index[block];
-            return Some((self.b.atom(Atom::Opaque(id), born), false));
+            return Some((self.b.atom(Atom::Opaque(k.0, k.1), born), false));
         }
         if forward.len() == args.len()
             && let Some(&(_, m)) = forward.first()
@@ -1028,8 +1105,10 @@ impl<'a> Lanes<'a> {
                 if holds {
                     self.joins.push(Join {
                         block,
+                        key: k,
                         id,
                         value,
+                        derived,
                         args,
                     });
                     if !exec {
@@ -1040,11 +1119,11 @@ impl<'a> Lanes<'a> {
                 }
             }
         }
-        if self.console {
-            self.console_pending.extend(args);
+        if self.mask_joins.insert(k, (block, derived, args)).is_none() {
+            self.pending_mask_joins.push(k);
         }
         let born = self.index[block];
-        Some((self.b.atom(Atom::Phi(id), born), derived))
+        Some((self.b.atom(Atom::Phi(k.0, k.1), born), derived))
     }
 
     fn operand(&mut self, inst: &Inst, op: &Operand) -> Option<(Bool, bool)> {
@@ -1135,9 +1214,13 @@ impl<'a> Lanes<'a> {
             "cselect" => {
                 let (a, c) = (arg(0, self)?, arg(1, self)?);
                 let scc = inst.read(Reg::Scc)?;
-                let born = self.born(scc);
-                let u = self.b.atom(Atom::Uniform(scc), born);
-                (self.b.ite(u, a, c), None)
+                if self.clear_after_loop(scc) {
+                    (c, None)
+                } else {
+                    let born = self.born(scc);
+                    let u = self.b.atom(Atom::Uniform(scc), born);
+                    (self.b.ite(u, a, c), None)
+                }
             }
             _ => {
                 let (a, c) = (arg(0, self)?, arg(1, self)?);
@@ -1162,6 +1245,30 @@ impl<'a> Lanes<'a> {
             scc,
             resolved,
         })
+    }
+
+    /// Whether SCC value `scc` is clear wherever it is read: the instruction
+    /// before an `s_cbranch_execnz` that closes a loop wrote it as "the EXEC
+    /// it leaves is not empty" (`s_andn2_wrexec`, say), and the wave leaves
+    /// `do { .. } while (EXEC)` with EXEC empty.
+    fn clear_after_loop(&self, scc: Value) -> bool {
+        let Some(&(b, i)) = self.defs.get(&scc) else {
+            return false;
+        };
+        let block = &self.p.blocks[b];
+        let (Some(writer), Some(last)) = (block.insts.get(i), block.insts.last()) else {
+            return false;
+        };
+        let exec = writer.write(Reg::S(EXEC));
+        let back = match block.exit {
+            Exit::Branch { taken, .. } => self.index[taken] <= self.index[b],
+            _ => false,
+        };
+        back && i + 2 == block.insts.len()
+            && exec.is_some()
+            && last.name() == "s_cbranch_execnz"
+            && last.read(Reg::S(EXEC)) == exec
+            && (!self.p.wave64 || last.read(Reg::S(EXEC + 1)) == writer.write(Reg::S(EXEC + 1)))
     }
 
     /// Whether operand `op` of `inst` reads a mask of
@@ -1251,6 +1358,11 @@ impl<'a> Lanes<'a> {
                     if let (Some(scc), Some(m)) = (inst.write(Reg::Scc), r.scc) {
                         self.scc_lane.insert(scc, m);
                         self.scc_wave.insert(scc, (m, false));
+                        if !r.resolved
+                            && (r.exec.is_some() || exec.is_some_and(|e| self.b.implies(m, e)))
+                        {
+                            self.scc_active.insert(scc);
+                        }
                     }
                 }
                 // `s_cmp_eq/lg` of a mask: "no lane differs" per lane.
@@ -1261,15 +1373,43 @@ impl<'a> Lanes<'a> {
                     && rest
                         .strip_suffix(width)
                         .is_some_and(|r| r == "eq_u" || r == "lg_u")
-                    && let [a, c] = &src[..]
+                    && let [a_op, c_op] = &src[..]
                     && let (Some((a, _)), Some((c, _))) =
-                        (self.operand(inst, a), self.operand(inst, c))
+                        (self.operand(inst, a_op), self.operand(inst, c_op))
                 {
                     let ne = self.b.xor(a, c);
                     let eq = rest.starts_with("eq");
                     let m = if eq { self.b.not(ne) } else { ne };
                     self.scc_lane.insert(scc, m);
                     self.scc_wave.insert(scc, (ne, eq));
+                    if !self.pinned(inst, Some(a_op))
+                        && !self.pinned(inst, Some(c_op))
+                        && exec.is_some_and(|e| self.b.implies(ne, e))
+                    {
+                        self.scc_active.insert(scc);
+                    }
+                }
+                // `s_bcnt1` of a mask every running lane sees alike (EXEC under
+                // a scalar condition, or EXEC itself): its SCC ("some lane is
+                // set") is each lane's own bit, so a branch on it needs no ballot.
+                if takes_mask
+                    && name.starts_with("s_bcnt1_i32_b")
+                    && let Some(scc) = inst.write(Reg::Scc)
+                    && let [a] = &src[..]
+                    && let Some((m, true)) = self.operand(inst, a)
+                {
+                    let e = exec.unwrap_or(Bool::TRUE);
+                    let own = self.b.given(m, e);
+                    if !self.pinned(inst, Some(a))
+                        && self.b.implies(m, e)
+                        && self
+                            .b
+                            .support(own)
+                            .iter()
+                            .all(|a| matches!(a, Atom::Uniform(_)))
+                    {
+                        self.scc_lane.insert(scc, own);
+                    }
                 }
             }
             Fields::Valu(v) => {
@@ -1283,10 +1423,15 @@ impl<'a> Lanes<'a> {
                 };
                 // A select reads a mask nothing else may: a join of compare
                 // results is resolved here, as for EXEC.
-                if name == "v_cndmask_b32"
+                if (name == "v_cndmask_b32" || name.contains("_co_ci_"))
                     && let Some(&Operand::Scalar { code, .. }) = v.src.get(2)
                     && code != NULL
                     && let Some(k) = self.key(|r| inst.read(r), code)
+                {
+                    self.mask(k);
+                }
+                if matches!(name, "v_div_fmas_f32" | "v_div_fmas_f64")
+                    && let Some(k) = self.key(|r| inst.read(r), VCC)
                 {
                     self.mask(k);
                 }
@@ -1510,7 +1655,7 @@ fn has_defined_opaque(b: &Bools, defs: &Map<Value, (usize, usize)>, x: Bool) -> 
         return false;
     };
     if lo == Bool::FALSE && hi == Bool::TRUE {
-        return matches!(atom, Atom::Opaque(v) if defs.contains_key(&v));
+        return matches!(atom, Atom::Opaque(v, _) if defs.contains_key(&v));
     }
     let mut stack = vec![x];
     let mut seen = HashSet::new();
@@ -1521,7 +1666,7 @@ fn has_defined_opaque(b: &Bools, defs: &Map<Value, (usize, usize)>, x: Bool) -> 
         let Some((atom, lo, hi)) = b.node(cur) else {
             continue;
         };
-        if let Atom::Opaque(v) = atom
+        if let Atom::Opaque(v, _) = atom
             && defs.contains_key(&v)
         {
             return true;
@@ -1684,8 +1829,7 @@ mod tests {
         let hi = p.inputs.iter().find(|i| i.0 == Reg::S(EXEC + 1)).unwrap().1;
         assert_eq!(insts[1].read(Reg::S(EXEC + 1)), Some(hi));
         let e = s.execs[0][1].unwrap();
-        assert_eq!(s.bools.support(e), [Atom::Opaque(lo)]);
-        assert_eq!(s.pairs.get(&lo), Some(&hi));
+        assert_eq!(s.bools.support(e), [Atom::Opaque(lo, hi)]);
         assert_eq!(s.execs[0][2], Some(e));
     }
 
@@ -1991,5 +2135,45 @@ mod tests {
         assert!(!b.meet(&[(reach, true), (guard, true), (skip, true)]));
         assert!(!b.meet(&[(reach, true), (guard, true), (guard, false)]));
         assert!(b.meet(&[(reach, true), (guard, true)]));
+    }
+    /// A loop-carried mask initialized to constant 0 and accumulated with a
+    /// compare on the back edge stays tracked as a lane mask (in `masks` and
+    /// `mask_joins`), rather than falling into `other` on the first pass when
+    /// only the constant entry edge has been seen.
+    #[test]
+    fn a_loop_mask_joined_with_zero_stays_a_mask() {
+        let p = build(
+            &[
+                0xBE84_0380, // s_mov_b32 s4, 0
+                0xBE82_0480, // s_mov_b64 s[2:3], 0
+                0x7D84_0080, // 8: v_cmp_eq_u32 vcc, 0, v0
+                0x8882_026A, // s_or_b64 s[2:3], vcc, s[2:3]
+                0x8004_8104, // s_add_u32 s4, s4, 1
+                0xBF0A_8404, // s_cmp_lt_u32 s4, 4
+                0xBF85_FFFB, // s_cbranch_scc1 -> 8
+                0x8786_027E, // s_and_b64 s[6:7], exec, s[2:3]
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let lo = p.blocks[1]
+            .phis
+            .iter()
+            .find(|phi| phi.reg == Reg::S(2))
+            .expect("loop header phi for s2")
+            .value;
+        let hi = p.blocks[1]
+            .phis
+            .iter()
+            .find(|phi| phi.reg == Reg::S(3))
+            .expect("loop header phi for s3")
+            .value;
+        for s in [structure(&p).unwrap(), structure_console(&p).unwrap()] {
+            assert!(s.masks.contains_key(&lo), "s2 phi must be tracked as mask");
+            assert!(
+                s.mask_joins.contains_key(&(lo, hi)),
+                "s[2:3] phi must be a mask join"
+            );
+        }
     }
 }

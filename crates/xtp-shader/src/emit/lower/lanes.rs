@@ -314,7 +314,6 @@ impl<'a> Lower<'a> {
                 let upper = self.s.m.bin(c, Bin::Add, upper, bias);
                 let z = self.s.m.i32(0);
                 let empty = self.s.m.cmp(c, pred::EQ, count, z);
-                self.emitted_double_count = true;
                 return Ok(self.s.m.select(c, empty, z, upper));
             }
             Shape::K(k) => return Ok(self.s.m.i32(k)),
@@ -338,10 +337,10 @@ impl<'a> Lower<'a> {
                 (op, src, mask, ident, Some(inclusive))
             }
         };
+        if self.s.mesh.is_some() {
+            return self.mesh_wave_reduction(op, src, mask, ident, prefix);
+        }
         if self.mask_data == MaskData::None {
-            if self.s.mesh.is_some() {
-                return self.mesh_wave_reduction(op, src, mask, ident, prefix);
-            }
             return Err("a wave reduction in a mesh shader");
         }
         if self.split && !self.console_cf {

@@ -12,16 +12,18 @@ use crate::structure::Bool;
 impl<'a> Lower<'a> {
     /// The DXIL form of an IR value.
     pub(super) fn get(&mut self, v: Value) -> Result<Val, Why> {
-        if self.phi_at.contains_key(&v) {
-            self.read_phis.insert(v);
-        }
         let is_mask = self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v);
         match self.vals.get(&v) {
             Some(&Val::Missing(_)) | None if self.mask_ok && is_mask => {
                 return self.mask_dword(v).map(Val::I32);
             }
             Some(&Val::Missing(w)) => return Err(w),
-            Some(&val) => return Ok(val),
+            Some(&val) => {
+                if self.phi_at.contains_key(&v) {
+                    self.read_phis.insert(v);
+                }
+                return Ok(val);
+            }
             None => {}
         }
         if let Some(&(param, dword)) = self.params.get(&v) {
