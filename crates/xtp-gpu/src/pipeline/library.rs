@@ -2366,7 +2366,8 @@ mod tests {
         assert!(!NAMES.lock().unwrap().contains_key(name));
     }
 
-    /// A pipeline made while a save holds the library is stored after it
+    /// A pipeline whose compile a save overlaps (the save takes the
+    /// library after the ask looked in it) is stored after the save
     /// ([`store_waiting`]), and the next ask of its name loads it: the
     /// draw that waits for it does not wait for the save.
     #[test]
@@ -2383,11 +2384,24 @@ mod tests {
         let k = kernel(&host.device, 3);
         let name = "2ba8e5a9f801daed4f47494670a54d27";
         assert!(LATER.lock().unwrap().is_empty());
-        // A save holding the library alone, as its serialisation does.
-        let saving = library.write().unwrap();
+        let timeout = Duration::from_secs(10);
+        let (entered, compiling) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
         let made = std::thread::scope(|s| {
-            let made = s.spawn(|| ask(&library, &host.device, &k, name));
-            let until = Instant::now() + Duration::from_secs(10);
+            // The ask has looked in the library and is compiling...
+            let (library, k) = (&library, &k);
+            let made = s.spawn(move || {
+                ask_with(library, &host.device, k, name, || {
+                    entered.send(()).unwrap();
+                    held.recv_timeout(timeout).unwrap();
+                })
+            });
+            compiling.recv_timeout(timeout).unwrap();
+            // ...when a save takes the library alone, as its
+            // serialisation does.
+            let saving = library.write().unwrap();
+            release.send(()).unwrap();
+            let until = Instant::now() + timeout;
             loop {
                 if !LATER.lock().unwrap().is_empty() {
                     break;
@@ -2397,7 +2411,7 @@ mod tests {
             }
             // The save lets go, and the waiting pipelines are stored.
             drop(saving);
-            store_waiting(&library);
+            store_waiting(library);
             made.join().unwrap()
         });
         assert_eq!(made, Source::Made);
