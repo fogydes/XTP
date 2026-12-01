@@ -1493,6 +1493,43 @@ enum Source {
     Known,
 }
 
+/// Whether a pipeline made while a save writes the library out is stored
+/// after the save, and handed to the draws that wait for it at once
+/// (`XTP_LIBRARY_STORE_LATER`, on by default; `0`: its store waits for the
+/// save, as before). A save holds the library alone while it serialises
+/// it, seconds for a big one, and every pipeline made meanwhile, one a
+/// frame waits for among them, waited for it before it was used.
+fn store_later() -> bool {
+    static ON: LazyLock<xtp_core::ab::Switch<bool>> =
+        LazyLock::new(|| xtp_core::ab::switch("XTP_LIBRARY_STORE_LATER", true));
+    ON.get()
+}
+
+/// A pipeline made during a save: its names ([`slot`]), the slots whose
+/// load failed here, and the made pipeline.
+struct Later {
+    slots: Vec<(String, HSTRING)>,
+    failed: [bool; SLOTS],
+    // SAFETY: D3D12 objects are free-threaded; stored or dropped off the
+    // thread that made it.
+    pso: ID3D12PipelineState,
+}
+// SAFETY: as above.
+unsafe impl Send for Later {}
+
+/// Pipelines made while a save wrote the library out, stored after it
+/// ([`store_waiting`]).
+static LATER: Mutex<Vec<Later>> = Mutex::new(Vec::new());
+
+/// Stores the pipelines made while a save held the library ([`LATER`]).
+fn store_waiting(library: &RwLock<Library>) {
+    let waiting = std::mem::take(&mut *LATER.lock().unwrap_or_else(|e| e.into_inner()));
+    for Later { slots, failed, pso } in &waiting {
+        let l = library.read().unwrap_or_else(|e| e.into_inner());
+        l.store(slots, failed, pso);
+    }
+}
+
 /// [`pipeline`] in `library`, and where it came from.
 ///
 /// A pipeline is looked for under each of its names ([`slot`]) the library
@@ -1596,8 +1633,23 @@ fn found_in(
     // can load the result once it has been stored.
     let pso = create()?;
     MADE.fetch_add(1, Ordering::Relaxed);
-    let l = take();
-    l.store(&slots, &failed, &pso);
+    // A save holds the library alone while it serialises it: the made
+    // pipeline is stored after the save ([`LATER`]), and the draw that
+    // waits for it takes it now.
+    match library.try_read() {
+        Ok(l) => l.store(&slots, &failed, &pso),
+        Err(std::sync::TryLockError::WouldBlock) if store_later() => {
+            LATER.lock().unwrap_or_else(|e| e.into_inner()).push(Later {
+                slots: slots.to_vec(),
+                failed,
+                pso: pso.clone(),
+            });
+        }
+        Err(_) => {
+            let l = library.read().unwrap_or_else(|e| e.into_inner());
+            l.store(&slots, &failed, &pso);
+        }
+    }
     keep_stand_in(&pso);
     Ok((pso, Source::Made))
 }
@@ -1842,6 +1894,8 @@ fn write_library(
         write_names(library, place, &names, Some(file));
         Ok(Some((size, added)))
     })();
+    // Pipelines made while the serialisation held the library ([`LATER`]).
+    store_waiting(library);
     let serialised = match serialised {
         Ok(result) => result,
         Err(e) => {
@@ -2310,6 +2364,50 @@ mod tests {
         });
         assert_eq!(library.read().unwrap().added.load(Ordering::Relaxed), 2);
         assert!(!NAMES.lock().unwrap().contains_key(name));
+    }
+
+    /// A pipeline made while a save holds the library is stored after it
+    /// ([`store_waiting`]), and the next ask of its name loads it: the
+    /// draw that waits for it does not wait for the save.
+    #[test]
+    fn a_pipeline_made_during_a_save_is_stored_after_it() {
+        use std::time::{Duration, Instant};
+
+        let test = "pipeline::library::tests::a_pipeline_made_during_a_save_is_stored_after_it";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let device = host.device.cast::<ID3D12Device1>().unwrap();
+        let library = RwLock::new(open(&device, Blob::None, None).unwrap());
+        let k = kernel(&host.device, 3);
+        let name = "2ba8e5a9f801daed4f47494670a54d27";
+        assert!(LATER.lock().unwrap().is_empty());
+        // A save holding the library alone, as its serialisation does.
+        let saving = library.write().unwrap();
+        let made = std::thread::scope(|s| {
+            let made = s.spawn(|| ask(&library, &host.device, &k, name));
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                if !LATER.lock().unwrap().is_empty() {
+                    break;
+                }
+                assert!(Instant::now() < until, "the ask never deferred");
+                std::thread::yield_now();
+            }
+            // The save lets go, and the waiting pipelines are stored.
+            drop(saving);
+            store_waiting(&library);
+            made.join().unwrap()
+        });
+        assert_eq!(made, Source::Made);
+        assert!(LATER.lock().unwrap().is_empty());
+        assert!(
+            library.read().unwrap().names().held.contains(name),
+            "stored under its name"
+        );
+        assert_eq!(ask(&library, &host.device, &k, name), Source::Library);
+        assert_eq!(library.read().unwrap().added.load(Ordering::Relaxed), 1);
     }
 
     /// A save that fails leaves the library's pipelines to save: the next
