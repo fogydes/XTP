@@ -4474,6 +4474,19 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        // Left in the copy ([`crate::wcback`]): the list's hazards know of
+        // the write (later inputs, indirect arguments); nothing comes back.
+        let back = !crate::wcback::leaves(shadow, address as u64, len as u64);
+        self.gpu_write(shadow, address, len, back);
+    }
+
+    fn gpu_write(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+        back: bool,
+    ) {
         shadow.note_gpu_written();
         let mut deferred = self.deferred();
         let writes = &mut deferred.buffer_writes;
@@ -4487,6 +4500,9 @@ impl HostList {
             writes.record(copy, address, len);
         }
         deferred.indirect_writers.record(&shadow.buffer, true);
+        if !back {
+            return;
+        }
         let writer = self.writer.load(Ordering::Relaxed);
         if let Some(Step::GpuWrite(previous, from, bytes, previous_writer)) =
             deferred.copies.last_mut()
@@ -6879,6 +6895,7 @@ impl Meter {
                 making = crate::pipeline::making()
             );
             tracing::info!("snapshots per frame: {snapshot_ms:.3} ms");
+            crate::wcback::line(frames);
             tracing::info!(
                 "UAV barriers per frame for the copy paths: {uav_barriers:.1} emitted \
                  ({uav_barriers_skipped:.1} skipped, none pending or already ordered)"

@@ -1835,6 +1835,14 @@ impl Listing {
                 writes.sort_unstable_by_key(order);
             }
         }
+        writes.retain(|(shadow, from, to)| {
+            if crate::wcback::leaves(shadow, *from, to - from) {
+                shadow.note_gpu_written();
+                false
+            } else {
+                true
+            }
+        });
         due.given_reads.extend(
             reads
                 .iter()
