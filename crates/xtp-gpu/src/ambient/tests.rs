@@ -41,6 +41,47 @@ fn cut_and_floor_settings() {
 }
 
 #[test]
+fn fog_cap_defaults_to_one_and_only_an_explicit_zero_disables_it() {
+    assert_eq!(settings_with(&[]).air, 1.0);
+    assert_eq!(settings_with(&[("XTP_AMBIENT_AIR", " 1.5 ")]).air, 1.5);
+    assert_eq!(settings_with(&[("XTP_AMBIENT_AIR", "0")]).air, 0.0);
+    for text in ["", "-1", "NaN", "inf", "bad"] {
+        assert_eq!(
+            settings_with(&[("XTP_AMBIENT_AIR", text)]).air,
+            0.0,
+            "{text}"
+        );
+    }
+    // The cap runs in estimate mode alone, and only with a positive multiple.
+    let estimate = Settings {
+        mode: Mode::Estimate(0.8),
+        ..settings_with(&[])
+    };
+    assert!(estimate.runs(Role::Air));
+    assert!(
+        !Settings {
+            mode: Mode::Constant(0.3),
+            ..estimate
+        }
+        .runs(Role::Air)
+    );
+    assert!(
+        !Settings {
+            mode: Mode::Off,
+            ..estimate
+        }
+        .runs(Role::Air)
+    );
+    assert!(
+        !Settings {
+            air: 0.0,
+            ..estimate
+        }
+        .runs(Role::Air)
+    );
+}
+
+#[test]
 fn settings_and_role_table() {
     assert_eq!(Mode::parse(""), Mode::Off);
     assert_eq!(Mode::parse("off"), Mode::Off);

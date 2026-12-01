@@ -103,7 +103,9 @@ struct Settings {
 impl Settings {
     /// XTP_AMBIENT is off when unset, 0 or off. A positive number scales
     /// the estimate, and constant:<level> uses fixed light with crease shade.
-    /// XTP_AMBIENT_AIR sets a positive cap multiplier in estimate mode.
+    /// XTP_AMBIENT_AIR sets a positive cap multiplier in estimate mode: unset
+    /// means 1, as the sibling project ships its fog cap, and an explicit 0
+    /// leaves the air as the title has it.
     /// XTP_AMBIENT_LAMPS sets a positive per-sample cap multiple of the slow
     /// frame mean in estimate mode (bounded by 20).
     /// XTP_PROBE_NEUTRAL sets a positive light level (capped at 2) that
@@ -116,7 +118,10 @@ impl Settings {
         let asked = |name| get(name).as_deref() == Some("1");
         Self {
             mode: Mode::parse(&get("XTP_AMBIENT").unwrap_or_default()),
-            air: number("XTP_AMBIENT_AIR"),
+            air: match get("XTP_AMBIENT_AIR") {
+                Some(text) => positive(&text).unwrap_or_default(),
+                None => 1.0,
+            },
             lamps: number("XTP_AMBIENT_LAMPS"),
             cut: number("XTP_AMBIENT_CUT").max(1.0).ln(),
             floor: number("XTP_AMBIENT_FLOOR"),
