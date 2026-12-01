@@ -481,6 +481,7 @@ pub(crate) fn host() -> Option<&'static Host> {
 /// The host GPU, created on first use, or why there is none (tests print
 /// it when they skip: `crate::testgpu`).
 pub(crate) fn created() -> &'static Result<Host, String> {
+    let began = std::time::Instant::now();
     let made = HOST.get_or_init(|| {
         let made = software().and_then(|software| create(software).map_err(|e| e.to_string()));
         if let Err(e) = &made {
@@ -488,6 +489,13 @@ pub(crate) fn created() -> &'static Result<Host, String> {
         }
         made
     });
+    let waited = began.elapsed().as_millis() as u64;
+    if waited >= 1000 {
+        tracing::info!(
+            ms = waited,
+            "a call waited for the host D3D12 device's creation"
+        );
+    }
     // In tests, the debug layer reports to `testgpu` from the device's first
     // use on, whichever way a test reached it.
     #[cfg(test)]
@@ -518,8 +526,11 @@ fn diagnostics_warp() -> bool {
 }
 
 fn create(software: bool) -> windows::core::Result<Host> {
+    let began = std::time::Instant::now();
+    tracing::info!("host D3D12 device creation begins");
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
+        let setup_began = std::time::Instant::now();
         // The debug layer only in builds with diagnostics.
         let debug = cfg!(feature = "diagnostics") && std::env::var_os("XTP_D3D12_DEBUG").is_some();
         if debug {
@@ -573,20 +584,35 @@ fn create(software: bool) -> windows::core::Result<Host> {
         }
         // DRED 1.2: the markers' texts kept with their breadcrumbs.
         crate::dred::enable();
+        tracing::info!(
+            ms = setup_began.elapsed().as_millis() as u64,
+            "host device setup (the debug layer, DRED)"
+        );
         let mut device: Option<ID3D12Device> = None;
         if software {
             let adapter = warp_adapter()?;
             crate::agility::create_device(&adapter, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
         } else {
+            let adapter_began = std::time::Instant::now();
             let adapter = crate::dxgi::host_adapter();
+            tracing::info!(
+                ms = adapter_began.elapsed().as_millis() as u64,
+                "host adapters enumerated, D3D12 support probed, one chosen"
+            );
+            let device_began = std::time::Instant::now();
             crate::agility::create_device(adapter.as_ref(), &mut device)?;
+            tracing::info!(
+                ms = device_began.elapsed().as_millis() as u64,
+                "host D3D12 device created on the chosen adapter"
+            );
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
         // Prime previously recorded static samplers before any root signature
         // with static samplers is created on this device.
         crate::pipeline::samplers::prime(&device);
+        let objects_began = std::time::Instant::now();
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
         let depth_bounds = device
             .CheckFeatureSupport(
@@ -628,9 +654,19 @@ fn create(software: bool) -> windows::core::Result<Host> {
             })?;
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
         // Heaps for buffers, made from now on by threads of their own.
+        tracing::info!(
+            ms = objects_began.elapsed().as_millis() as u64,
+            "host device objects made (feature check, queue, fences, descriptor heaps)"
+        );
+        let buffers_began = std::time::Instant::now();
         buffers::start(&device);
         let awake = awake::Awake::start_if_enabled(&device);
         tracing::info!(
+            ms = buffers_began.elapsed().as_millis() as u64,
+            "host buffer heaps' threads and the awake watcher started"
+        );
+        tracing::info!(
+            ms = began.elapsed().as_millis() as u64,
             synchronous = sync_submit(),
             depth_bounds,
             "host D3D12 device ready"
@@ -1914,11 +1950,9 @@ pub(crate) struct HostList {
     /// an earlier list in the submission before any barrier) may have
     /// un-barriered UAV writes pending (`list::barrier`, `barrier_groups`).
     uav_dirty: std::sync::atomic::AtomicBool,
-    /// The host buffers a UAV barrier scoped to them was recorded on since
-    /// the last UAV write to flush ([`Self::note_uav_barriered`]): later
-    /// copies from the same buffer take none of their own. Cleared with
-    /// `uav_dirty`, which writes again.
-    uav_barriered: Mutex<std::collections::HashSet<usize>>,
+    /// Tracks which host buffers may still have un-barriered UAV writes
+    /// pending for the copy paths (`list::copy_uav_barrier`).
+    uav_copy_state: Mutex<UavCopyState>,
     /// The UAV barriers this list's copy paths recorded: emitted (scoped to
     /// the buffer they order) and global ones skipped, since the list was
     /// made or reset ([`Self::barrier_recorded`], `take_barriers`). The
@@ -2304,9 +2338,12 @@ enum Step {
     /// Brings a texture's staging buffer up to date (and, optionally, decides
     /// its copy or records a late copy once refreshed): once per submission,
     /// whichever lists sample it, until a `Copy` or `Run` intervenes.
+    /// `(staging, decide, resource_key, deferrable)`.
     Texture(
         std::sync::Arc<crate::texture::Staging>,
         Option<Box<dyn Fn() + Send>>,
+        usize,
+        bool,
     ),
     /// Reads a CPU-written linear movie plane into a per-list upload buffer.
     Plane((usize, usize), Box<dyn Fn() + Send>),
@@ -2384,6 +2421,37 @@ impl WriteRanges {
     }
 }
 
+/// Whether the buffers a bind's shaders write via unordered access are
+/// tracked, so a copy takes a scoped UAV barrier only on one they wrote:
+/// unless `XTP_COPY_UAV_BUFFERS=0`, where every copy of a list with
+/// un-barriered shader writes takes one, as before the tracking.
+fn copy_uav_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| copy_uav_buffers_for(std::env::var("XTP_COPY_UAV_BUFFERS").ok().as_deref()))
+}
+
+/// [`copy_uav_buffers`] for `XTP_COPY_UAV_BUFFERS`'s value: on unless `0`.
+pub(crate) fn copy_uav_buffers_for(setting: Option<&str>) -> bool {
+    setting.is_none_or(|v| v.trim() != "0")
+}
+
+/// Per-buffer UAV write state for copy paths (`list::copy_uav_barrier`).
+enum UavCopyState {
+    /// Any buffer may have pending UAV writes (fresh/reset list, opaque
+    /// `mark_uav_dirty`, or a shader with runtime-indexed writes), except
+    /// those already given a scoped UAV barrier since then.
+    AllExcept(std::collections::HashSet<usize>),
+    /// A global UAV barrier ran since the last unknown write; only these
+    /// specific host buffers have had UAV writes since then.
+    Only(std::collections::HashSet<usize>),
+}
+
+impl Default for UavCopyState {
+    fn default() -> Self {
+        Self::AllExcept(std::collections::HashSet::new())
+    }
+}
+
 /// Per recording. Key zero covers submission-time writes to title memory.
 /// GPU writes name the shadow they actually target.
 #[derive(Default)]
@@ -2394,6 +2462,10 @@ struct BufferWrites {
     binding: bool,
     indexed_output: bool,
     shader_outputs: Vec<(usize, usize, usize)>,
+    /// Host `ID3D12Resource` raw pointers written via UAV during the last
+    /// completed bind, and whether that bind had runtime-indexed UAV writes.
+    last_uav_buffers: Vec<usize>,
+    last_uav_unknown: bool,
 }
 
 impl BufferWrites {
@@ -2543,7 +2615,7 @@ impl Pending {
                     Step::Refresh(_, address, len) => {
                         touches.reads.push((*address, address + len));
                     }
-                    Step::Texture(staging, _) => {
+                    Step::Texture(staging, _, _, _) => {
                         touches.reads.push(staging.range());
                         touches
                             .staging
@@ -2751,7 +2823,7 @@ impl Host {
                 ours: std::sync::atomic::AtomicBool::new(false),
                 upscale_id: AtomicU64::new(0),
                 uav_dirty: std::sync::atomic::AtomicBool::new(true),
-                uav_barriered: Default::default(),
+                uav_copy_state: Default::default(),
                 barriers: Default::default(),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
@@ -2984,6 +3056,7 @@ impl Host {
         // Preparing, without the waits for earlier submissions (counted as
         // waiting).
         batch.scratch.textures.clear();
+        batch.scratch.deferred_textures.clear();
         batch.scratch.title_write_ranges.clear();
         batch.scratch.groups.clear();
         batch.scratch.fill_destinations.clear();
@@ -3851,22 +3924,60 @@ impl HostList {
 
     /// Notes that a draw, dispatch, or indirect command ran on this list
     /// whose UAV writes have not yet been flushed by a global barrier.
+    /// Marks every host buffer as potentially dirty for copy paths.
     pub(crate) fn mark_uav_dirty(&self) {
         self.uav_dirty.store(true, Ordering::Release);
-        self.uav_barriered
+        *self
+            .uav_copy_state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .unwrap_or_else(|e| e.into_inner()) = UavCopyState::default();
+    }
+
+    /// Notes that a draw or dispatch bound through `begin_shader_outputs` /
+    /// `end_shader_outputs` ran on this list. Marks `uav_dirty` for global
+    /// flushes, and marks only the buffers that bind wrote via UAV (or all
+    /// buffers if it had runtime-indexed UAV writes) as needing a scoped
+    /// barrier before a copy reads them: unless `XTP_COPY_UAV_BUFFERS=0`,
+    /// where every buffer may have its writes pending, as
+    /// [`Self::mark_uav_dirty`].
+    pub(crate) fn mark_uav_dirty_for_bind(&self) {
+        self.uav_dirty.store(true, Ordering::Release);
+        let (unknown, buffers) = {
+            let mut deferred = self.deferred();
+            let writes = &mut deferred.buffer_writes;
+            (
+                std::mem::take(&mut writes.last_uav_unknown),
+                std::mem::take(&mut writes.last_uav_buffers),
+            )
+        };
+        let mut state = self
+            .uav_copy_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !copy_uav_buffers() || unknown {
+            *state = UavCopyState::default();
+        } else if !buffers.is_empty() {
+            match &mut *state {
+                UavCopyState::AllExcept(barriered) => {
+                    for buf in buffers {
+                        barriered.remove(&buf);
+                    }
+                }
+                UavCopyState::Only(dirty) => {
+                    dirty.extend(buffers);
+                }
+            }
+        }
     }
 
     /// Clears and returns whether an un-barriered UAV write may be pending
     /// on this list (also true right after creation or reset for cross-list
     /// ordering within multi-list submissions).
     pub(crate) fn take_uav_dirty(&self) -> bool {
-        self.uav_barriered
+        *self
+            .uav_copy_state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .unwrap_or_else(|e| e.into_inner()) = UavCopyState::Only(Default::default());
         self.uav_dirty.swap(false, Ordering::AcqRel)
     }
 
@@ -3878,25 +3989,21 @@ impl HostList {
         self.uav_dirty.load(Ordering::Acquire)
     }
 
-    /// Notes a UAV barrier scoped to `buffer` that a copy path of this list
-    /// just recorded: while these are the writes still pending (none of
-    /// [`Self::mark_uav_dirty`], [`Self::take_uav_dirty`], a reset since),
-    /// later copies from the same buffer order them with none of their own.
-    pub(crate) fn note_uav_barriered(&self, buffer: &ID3D12Resource) {
-        self.uav_barriered
+    /// Returns whether a copy reading `buffer` needs a UAV barrier scoped to
+    /// `buffer`, and marks `buffer` ordered if so.
+    pub(crate) fn take_copy_uav_barrier(&self, buffer: &ID3D12Resource) -> bool {
+        if !self.uav_dirty() {
+            return false;
+        }
+        let id = buffer.as_raw() as usize;
+        let mut state = self
+            .uav_copy_state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(buffer.as_raw() as usize);
-    }
-
-    /// Whether a UAV barrier scoped to `buffer` was recorded since the last
-    /// UAV write to flush: its writes are ordered for copies from `buffer`
-    /// already, and another one on it would only repeat the first.
-    pub(crate) fn uav_barriered(&self, buffer: &ID3D12Resource) -> bool {
-        self.uav_barriered
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&(buffer.as_raw() as usize))
+            .unwrap_or_else(|e| e.into_inner());
+        match &mut *state {
+            UavCopyState::AllExcept(barriered) => barriered.insert(id),
+            UavCopyState::Only(dirty) => dirty.remove(&id),
+        }
     }
 
     /// Counts a UAV barrier a copy path of this list recorded: `emitted`
@@ -4001,10 +4108,10 @@ impl HostList {
         self.writer.store(0, Ordering::Relaxed);
         self.upscale_id.store(0, Ordering::Relaxed);
         self.uav_dirty.store(true, Ordering::Relaxed);
-        self.uav_barriered
+        *self
+            .uav_copy_state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .unwrap_or_else(|e| e.into_inner()) = UavCopyState::default();
         for count in &self.barriers {
             count.store(0, Ordering::Relaxed);
         }
@@ -4373,6 +4480,9 @@ impl HostList {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
         if writes.binding {
             writes.shader_outputs.push((copy, address, len));
+            writes
+                .last_uav_buffers
+                .push(shadow.buffer.as_raw() as usize);
         } else {
             writes.record(copy, address, len);
         }
@@ -4440,7 +4550,11 @@ impl HostList {
     /// Shader UAVs are declared while binding, but they write after all the
     /// input copies of that command, even when both views alias.
     pub(crate) fn begin_shader_outputs(&self) {
-        self.deferred().buffer_writes.binding = true;
+        let mut deferred = self.deferred();
+        let writes = &mut deferred.buffer_writes;
+        writes.binding = true;
+        writes.last_uav_buffers.clear();
+        writes.last_uav_unknown = false;
     }
 
     pub(crate) fn end_shader_outputs(&self, bound: bool) {
@@ -4452,11 +4566,17 @@ impl HostList {
                 writes.record(copy, address, len);
             }
         }
-        if std::mem::take(&mut writes.indexed_output) && bound {
+        let indexed = std::mem::take(&mut writes.indexed_output);
+        if indexed && bound {
             // A shader indexing writable descriptors at run time can select
             // a descriptor installed after recording.
             writes.serial += 1;
             writes.unknown = writes.serial;
+            writes.last_uav_unknown = true;
+        }
+        if !bound {
+            writes.last_uav_buffers.clear();
+            writes.last_uav_unknown = false;
         }
     }
 
@@ -4767,7 +4887,9 @@ impl HostList {
     /// submitted, keeping it alive until the list is reset (tests).
     #[cfg(test)]
     pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
-        self.deferred().copies.push(Step::Texture(staging, None));
+        self.deferred()
+            .copies
+            .push(Step::Texture(staging, None, 0, false));
     }
 
     /// Like [`HostList::defer_texture`], running `after` in recorded order once
@@ -4777,9 +4899,24 @@ impl HostList {
         staging: std::sync::Arc<crate::texture::Staging>,
         after: impl Fn() + Send + 'static,
     ) {
-        self.deferred()
-            .copies
-            .push(Step::Texture(staging, Some(Box::new(after))));
+        self.defer_texture_deferrable(staging, 0, false, after);
+    }
+
+    /// Like [`HostList::defer_texture_with`], marking a predicated speculative
+    /// bindless upload as `deferrable` past `XTP_TEXTURE_FRAME_MS`.
+    pub(crate) fn defer_texture_deferrable(
+        &self,
+        staging: std::sync::Arc<crate::texture::Staging>,
+        resource: usize,
+        deferrable: bool,
+        after: impl Fn() + Send + 'static,
+    ) {
+        self.deferred().copies.push(Step::Texture(
+            staging,
+            Some(Box::new(after)),
+            resource,
+            deferrable,
+        ));
     }
 
     /// Refreshes a list-owned movie plane after settling its title memory range.
@@ -4957,8 +5094,29 @@ impl HostList {
                     moved(Moved::ListWrite, *bytes);
                     Kind::GpuWord
                 }
-                Step::Texture(staging, decide) => {
-                    if batch.texture_due(staging) {
+                Step::Texture(staging, decide, resource, deferrable) => {
+                    let key = std::sync::Arc::as_ptr(staging) as usize;
+                    let due = if batch.texture_due(staging) {
+                        true
+                    } else if !deferrable {
+                        // A required draw needs a texture that was earlier
+                        // queued or skipped as deferrable: promote it so the
+                        // draw always sees correct texels on this frame.
+                        if let Some(entry) = batch
+                            .scratch
+                            .texture_runs
+                            .iter_mut()
+                            .find(|(s, _, _)| std::sync::Arc::as_ptr(s) as usize == key)
+                        {
+                            entry.2 = false;
+                            false
+                        } else {
+                            batch.scratch.deferred_textures.remove(&key)
+                        }
+                    } else {
+                        false
+                    };
+                    if due {
                         let (from, to) = staging.range();
                         if wide
                             && batch
@@ -4966,7 +5124,11 @@ impl HostList {
                                 .is_none_or(|v| v <= batch.settled)
                             && !batch.has_staging_conflict(staging)
                         {
-                            batch.scratch.texture_runs.push(staging.clone());
+                            batch.scratch.texture_runs.push((
+                                staging.clone(),
+                                *resource,
+                                *deferrable,
+                            ));
                             if let Some(decide) = decide {
                                 texture_decisions.push(decide.as_ref());
                             }
@@ -5104,7 +5266,7 @@ fn is_polled(
 /// setting keeping the single-threaded paths. The pool itself still runs a
 /// lone item or a nested call on the calling thread
 /// ([`crate::workers::each_wide`]), so a parallel default cannot nest.
-fn prepared_wide() -> bool {
+pub(crate) fn prepared_wide() -> bool {
     static WIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WIDE.get_or_init(|| prepared_wide_enabled(std::env::var("XTP_WIDE").ok().as_deref()))
 }
@@ -5170,10 +5332,15 @@ struct BatchScratch {
     fills: Vec<(usize, usize, usize)>,
     fill_destinations: Vec<(usize, usize)>,
     fill_pieces: Vec<(usize, usize, usize)>,
-    /// Consecutive distinct staging buffers with no earlier in-flight users.
-    texture_runs: Vec<std::sync::Arc<crate::texture::Staging>>,
+    /// Consecutive distinct staging buffers with no earlier in-flight users:
+    /// `(staging, resource_key, deferrable)`.
+    texture_runs: Vec<(std::sync::Arc<crate::texture::Staging>, usize, bool)>,
     /// Staging buffers (by address) refreshed since the last title write.
     textures: std::collections::HashSet<usize>,
+    /// Deferrable staging buffers (by address) skipped past `XTP_TEXTURE_FRAME_MS`
+    /// in an earlier flush of this submission: promoted if a required draw later
+    /// samples the same texture.
+    deferred_textures: std::collections::HashSet<usize>,
     title_write_ranges: Vec<(usize, usize)>,
     drained: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     groups: Vec<std::ops::Range<usize>>,
@@ -5515,6 +5682,14 @@ impl Batch<'_> {
     }
 
     fn refresh_textures_with(&mut self, decisions: &mut Vec<&dyn Fn()>) {
+        self.refresh_textures_with_room(decisions, None);
+    }
+
+    fn refresh_textures_with_room(
+        &mut self,
+        decisions: &mut Vec<&dyn Fn()>,
+        room_override: Option<Option<u64>>,
+    ) {
         if self.scratch.texture_runs.is_empty() {
             for decide in decisions.drain(..) {
                 decide();
@@ -5527,30 +5702,134 @@ impl Batch<'_> {
         }
         let _texture = Phase::Textures.enter();
         crate::texture::net_walk();
-        if self.scratch.texture_runs.len() == 1 {
-            self.work.texture_bytes += self.scratch.texture_runs[0].refresh_no_net(|| ()) as u64;
-            self.scratch.texture_runs.clear();
-            drop(_texture);
-            for decide in decisions.drain(..) {
-                decide();
+        let polled = if crate::texture::guards_enabled() {
+            let poll_pages = &mut self.scratch.poll_pages;
+            poll_pages.clear();
+            poll_pages.extend(
+                self.scratch
+                    .texture_runs
+                    .iter()
+                    .filter(|(s, _, _)| !s.is_host_owned())
+                    .map(|(s, _, _)| {
+                        let (from, to) = s.range();
+                        (from / crate::watch::PAGE, to.div_ceil(crate::watch::PAGE))
+                    }),
+            );
+            if poll_pages.is_empty() {
+                None
+            } else {
+                Some(crate::watch::poll_merged_classified(poll_pages))
             }
-            return;
-        }
-        let dirty = &mut self.scratch.texture_runs;
-        dirty.retain(|staging| !staging.try_finish_clean());
-        if !dirty.is_empty() {
-            if dirty.len() > 2 {
-                dirty.sort_unstable_by_key(|a| std::cmp::Reverse(a.layout_size()));
+        } else {
+            None
+        };
+        let classify = |staging: &crate::texture::Staging| match &polled {
+            Some(p) => {
+                let (from, to) = staging.range();
+                p.classify(from, to)
             }
-            let bytes = std::sync::atomic::AtomicUsize::new(0);
-            crate::workers::each_wide(dirty.len(), &|i| {
-                // Submission is serialized. The earlier staging users and
-                // writers were ruled out before this run was queued.
-                bytes.fetch_add(dirty[i].refresh_no_net(|| ()), Ordering::Relaxed);
-            });
-            self.work.texture_bytes += bytes.into_inner() as u64;
-            dirty.clear();
+            None => crate::watch::PollKind::Fallback,
+        };
+        let mut runs = std::mem::take(&mut self.scratch.texture_runs);
+        runs.retain(|(staging, _, _)| !staging.try_finish_clean_polled(classify(staging)));
+        if !runs.is_empty() {
+            let mut required = Vec::new();
+            let mut deferrable = Vec::new();
+            for item in runs.drain(..) {
+                if item.2 {
+                    deferrable.push(item);
+                } else {
+                    required.push(item.0);
+                }
+            }
+            // Always refresh required (table-sampled and bake) textures on
+            // this frame so draws never lose correctness.
+            if required.len() == 1 {
+                let kind = classify(&required[0]);
+                self.work.texture_bytes += required[0].refresh_polled(kind, || ()) as u64;
+            } else if !required.is_empty() {
+                if required.len() > 2 {
+                    required.sort_unstable_by_key(|a| std::cmp::Reverse(a.layout_size()));
+                }
+                let bytes = std::sync::atomic::AtomicUsize::new(0);
+                crate::workers::each_wide(required.len(), &|i| {
+                    let kind = classify(&required[i]);
+                    bytes.fetch_add(required[i].refresh_polled(kind, || ()), Ordering::Relaxed);
+                });
+                self.work.texture_bytes += bytes.into_inner() as u64;
+            }
+
+            // Refresh deferrable bindless first uploads within the per-frame
+            // time cap (`XTP_TEXTURE_FRAME_MS`). Any texture left past the cap
+            // stays blank (predicate off: today's fallback) and is queued on
+            // the background pre-detile worker for the next frame.
+            if !deferrable.is_empty() {
+                let room_us = room_override.unwrap_or_else(crate::texture_async::frame_room_us);
+                if room_us == Some(0) {
+                    for (staging, resource, _) in deferrable {
+                        let key = std::sync::Arc::as_ptr(&staging) as usize;
+                        self.scratch.deferred_textures.insert(key);
+                        if staging.is_blank() && resource != 0 {
+                            crate::texture_async::enqueue_deferred(resource, staging);
+                        }
+                    }
+                } else {
+                    if deferrable.len() > 2 {
+                        // Smallest first when capped so more textures land
+                        // within the frame budget while large ones spill to
+                        // background workers; largest first when uncapped.
+                        if room_us.is_some() {
+                            deferrable.sort_unstable_by_key(|(a, _, _)| a.layout_size());
+                        } else {
+                            deferrable.sort_unstable_by_key(|(a, _, _)| {
+                                std::cmp::Reverse(a.layout_size())
+                            });
+                        }
+                    }
+                    let started = std::time::Instant::now();
+                    let bytes = std::sync::atomic::AtomicUsize::new(0);
+                    let capped = std::sync::atomic::AtomicBool::new(false);
+                    let ran: Vec<std::sync::atomic::AtomicBool> = (0..deferrable.len())
+                        .map(|_| std::sync::atomic::AtomicBool::new(false))
+                        .collect();
+                    let run_one = |i: usize| {
+                        if let Some(room) = room_us
+                            && i > 0
+                            && (capped.load(Ordering::Relaxed)
+                                || started.elapsed().as_micros() as u64 >= room)
+                        {
+                            capped.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        let kind = classify(&deferrable[i].0);
+                        bytes.fetch_add(
+                            deferrable[i].0.refresh_polled(kind, || ()),
+                            Ordering::Relaxed,
+                        );
+                        ran[i].store(true, Ordering::Relaxed);
+                    };
+                    if deferrable.len() == 1 {
+                        run_one(0);
+                    } else {
+                        crate::workers::each_wide(deferrable.len(), &run_one);
+                    }
+                    self.work.texture_bytes += bytes.into_inner() as u64;
+                    if room_override.is_none() {
+                        crate::texture_async::record_frame_us(started.elapsed().as_micros() as u64);
+                    }
+                    for ((staging, resource, _), done) in deferrable.into_iter().zip(ran) {
+                        if !done.into_inner() {
+                            let key = std::sync::Arc::as_ptr(&staging) as usize;
+                            self.scratch.deferred_textures.insert(key);
+                            if staging.is_blank() && resource != 0 {
+                                crate::texture_async::enqueue_deferred(resource, staging);
+                            }
+                        }
+                    }
+                }
+            }
         }
+        self.scratch.texture_runs = runs;
         drop(_texture);
         for decide in decisions.drain(..) {
             decide();
@@ -5671,6 +5950,7 @@ impl Batch<'_> {
     fn title_written(&mut self) {
         self.flush();
         self.scratch.textures.clear();
+        self.scratch.deferred_textures.clear();
     }
 
     /// Like [`Batch::title_written`], recording `[address, address + len)`
@@ -7188,7 +7468,7 @@ pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRI
 /// skipped: global ones because the list had no pending un-barriered
 /// shader writes ([`HostList::uav_dirty`]), so nothing was left for them
 /// to order, or scoped ones the buffer had already taken
-/// ([`HostList::uav_barriered`]). A
+/// ([`HostList::take_copy_uav_barrier`]). A
 /// mirror of every list's own counts ([`HostList::barrier_recorded`]): the
 /// tests read a list's own, which other tests' lists do not touch.
 pub(crate) mod barriers {
@@ -7881,5 +8161,69 @@ mod batch {
         assert!(batch.scratch.fills.is_empty());
         assert!(batch.scratch.refreshes.is_empty());
         assert!(batch.scratch.gpu_writes.is_empty());
+    }
+
+    /// With zero frame budget left (`room_override = Some(Some(0))`), deferrable
+    /// textures are skipped (staying blank, recorded in `deferred_textures`)
+    /// while required textures in the same batch still refresh; a later required
+    /// step for a previously deferred texture promotes and refreshes it.
+    #[test]
+    fn deferrable_textures_respect_frame_cap_and_required_draws_promote() {
+        let Some(gpu) = crate::testgpu::device("host::batch::deferrable_frame_cap") else {
+            return;
+        };
+        let (r_req, s_req) = crate::texture::tests::test_staging_4x4(0x11);
+        let (r_def, s_def) = crate::texture::tests::test_staging_4x4(0x22);
+        let (r_promo, s_promo) = crate::texture::tests::test_staging_4x4(0x33);
+
+        // 1. Direct batch flush with zero deferrable room: `s_req` refreshes,
+        // `s_def` is deferred (stays blank, tracked in `deferred_textures`).
+        let mut batch = Batch {
+            submission: crate::shadow::submission(),
+            ..Batch::default()
+        };
+        batch.texture_due(&s_req);
+        batch.texture_due(&s_def);
+        batch
+            .scratch
+            .texture_runs
+            .push((s_req.clone(), r_req as usize, false));
+        batch.scratch.texture_runs.push((s_def.clone(), 0, true));
+        let mut decisions: Vec<&dyn Fn()> = Vec::new();
+        batch.refresh_textures_with_room(&mut decisions, Some(Some(0)));
+        assert!(!s_req.is_blank(), "required texture must refresh");
+        assert_eq!(crate::texture::tests::staging_first_row(&s_req), [0x11; 16]);
+        assert!(s_def.is_blank(), "deferrable texture skipped at zero room");
+        assert!(
+            batch
+                .scratch
+                .deferred_textures
+                .contains(&(Arc::as_ptr(&s_def) as usize))
+        );
+
+        // 2. A later required step in the same submission promotes `s_def` out
+        // of `deferred_textures` and refreshes it synchronously.
+        let list = gpu.host().new_list().unwrap();
+        list.defer_texture_deferrable(s_promo.clone(), 0, true, || {});
+        list.defer_texture_deferrable(s_promo.clone(), r_promo as usize, false, || {});
+        list.defer_texture_deferrable(s_def.clone(), r_def as usize, false, || {});
+        list.run_deferred_with(&mut batch, true);
+        assert!(
+            !s_promo.is_blank(),
+            "promoted in-batch texture must refresh"
+        );
+        assert_eq!(
+            crate::texture::tests::staging_first_row(&s_promo),
+            [0x33; 16]
+        );
+        assert!(
+            !s_def.is_blank(),
+            "previously deferred texture must refresh when required later"
+        );
+        assert_eq!(crate::texture::tests::staging_first_row(&s_def), [0x22; 16]);
+
+        for r in [r_req, r_def, r_promo] {
+            crate::texture::tests::test_release(r);
+        }
     }
 }
