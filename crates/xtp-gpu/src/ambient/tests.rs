@@ -426,6 +426,63 @@ fn gray(bits: u32) -> f32 {
     (bits & 511) as f32 * 2.0f32.powi((bits >> 27) as i32 - 24)
 }
 
+/// Packs RGB9E5 as the raise's `pack` does, for light the test seeds.
+fn pack9e5(c: [f32; 3]) -> u32 {
+    let top = c[0].max(c[1]).max(c[2]);
+    let mut e = (top.max(1e-9).log2().floor() as i32 + 16).clamp(0, 31);
+    let mut scale = 2.0f32.powi(24 - e);
+    if top * scale >= 511.5 {
+        e = (e + 1).min(31);
+        scale = 2.0f32.powi(24 - e);
+    }
+    let m: [u32; 3] = c.map(|v| ((v * scale + 0.5) as u32).min(511));
+    m[0] | (m[1] << 9) | (m[2] << 18) | ((e as u32) << 27)
+}
+
+#[test]
+fn raise_drops_probe_garbage_and_bounds_what_it_keeps() {
+    let Some(gpu) = testgpu::device("ambient raise scrub") else {
+        return;
+    };
+    let settings = Settings {
+        mode: Mode::Estimate(0.8),
+        ..settings_with(&[])
+    };
+    let passes = Passes::make(&gpu.device, settings).unwrap();
+    let scene = Scene::new(&gpu.device);
+    let list = gpu.new_list().unwrap();
+    scene.prepare(&list);
+    // A uniform estimate of 2.0: the resolve raises to 1.6 with level 0.8.
+    scene.clear_radiance(&list, 2.0, &[]);
+    assert!(passes.record(&list, settings, &scene.bound(Role::Radiance)));
+
+    // What the probes' memory leaves in place of the resolve's light: magenta
+    // (green far under red and blue) and the bluer violet kind are dropped, so
+    // the estimate stands alone; plain light above the estimate stays; blocks
+    // of other memory (all bits set: 65408 of each channel) are kept only up
+    // to `most` times the estimate.
+    let cases: [(&str, u32, f32); 4] = [
+        ("magenta", pack9e5([0.7, 0.05, 0.7]), 1.6),
+        ("violet", pack9e5([0.1, 0.1, 0.8]), 1.6),
+        ("blocks of memory", 0xffff_ffff, 6.4),
+        ("plain light", pack9e5([3.0, 3.0, 3.0]), 3.0),
+    ];
+    let mut reads = Vec::new();
+    for (_, word, _) in cases {
+        scene.clear_light(&list, word);
+        assert!(passes.record(&list, settings, &scene.bound(Role::Resolve)));
+        reads.push(Readback::copy(&gpu, &list, &scene.light));
+    }
+    list.close();
+    gpu.execute(&[&list]);
+    gpu.drain();
+
+    for ((name, _, want), read) in cases.into_iter().zip(&reads) {
+        let got = gray(read.word(64, 36, 0));
+        assert!((got - want).abs() < 0.02, "{name}: {got}, want {want}");
+    }
+}
+
 #[test]
 fn estimate_passes_use_radiance_and_bound_light() {
     let Some(gpu) = testgpu::device("ambient estimate") else {

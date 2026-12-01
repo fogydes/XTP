@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Adapted from the ambient passes of a VIctory fork; the cut reset follows
-// edsuuu/VI-BR-PORT@370700b6 and the floor follows crbns/victory-tapin@a08708c3.
+// edsuuu/VI-BR-PORT@370700b6, the floor follows crbns/victory-tapin@a08708c3
+// and the probe-garbage filters follow beloooo's VIctory-Belobug-AMD.
 
 #define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0, flags=DESCRIPTORS_VOLATILE)), UAV(u1), UAV(u2)"
 #define CX 64
@@ -272,9 +273,19 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     if (floor_share > 0.0) found = max(found, floor_share * cells[GEO].x * level * open);
     if (min_light > 0.0) found = max(found, float3(1.0, 0.98, 0.94) * min_light * open);
     float3 was = unpack(light[p]);
+    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    // Magenta/violet garbage the probes' memory held (green far under red and
+    // blue): dropped, as in beloooo's VIctory-Belobug-AMD ("Filter magenta
+    // garbage probes"). Not an AMD-only fault.
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    // And the bluer kind of it (blue over 2.5x green and over red): left as
+    // a faint violet by the line above. The sky's light keeps green above
+    // 0.4x blue, sunsets keep blue low, so neither is touched.
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
