@@ -102,8 +102,9 @@ struct Settings {
 }
 
 impl Settings {
-    /// XTP_AMBIENT is off when unset, 0 or off. A positive number scales
-    /// the estimate, and constant:<level> uses fixed light with crease shade.
+    /// XTP_AMBIENT defaults to 0.8, as the sibling project ships its light
+    /// estimate; 0 or off turns it off. A positive number scales the
+    /// estimate, and constant:<level> uses fixed light with crease shade.
     /// XTP_AMBIENT_AIR sets a positive cap multiplier in estimate mode: unset
     /// means 1, as the sibling project ships its fog cap, and an explicit 0
     /// leaves the air as the title has it.
@@ -121,7 +122,7 @@ impl Settings {
         let number = |name| get(name).as_deref().and_then(positive).unwrap_or_default();
         let asked = |name| get(name).as_deref() == Some("1");
         Self {
-            mode: Mode::parse(&get("XTP_AMBIENT").unwrap_or_default()),
+            mode: Mode::parse(&get("XTP_AMBIENT").unwrap_or_else(|| "0.8".to_owned())),
             air: match get("XTP_AMBIENT_AIR") {
                 Some(text) => positive(&text).unwrap_or_default(),
                 None => 1.0,

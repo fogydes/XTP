@@ -37,7 +37,15 @@ fn cut_and_floor_settings() {
         (settings.cut, settings.floor, settings.min_light),
         (4.0_f32.ln(), 0.75, 0.12)
     );
-    assert!(!settings.runs(Role::Resolve));
+    // The estimate runs by default (the sibling's light estimate), and an
+    // explicit 0 or off turns it off.
+    assert!(settings.runs(Role::Resolve));
+    for text in ["0", "off"] {
+        assert!(
+            !settings_with(&[("XTP_AMBIENT", text)]).runs(Role::Resolve),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -1065,7 +1073,12 @@ fn specular_settings_and_sky_cap() {
     assert_eq!(clamped.specular, Some((0.5, 1.0)));
     assert!(clamped.runs(Role::Radiance));
     assert!(clamped.runs(Role::Specular));
-    assert!(!clamped.runs(Role::Resolve));
+    // The estimate runs by default; an explicit 0 keeps it off all the same.
+    assert!(clamped.runs(Role::Resolve));
+    assert!(
+        !settings_with(&[("XTP_AMBIENT", "0"), ("XTP_AMBIENT_SPECULAR", "0.5, 2.0"),])
+            .runs(Role::Resolve)
+    );
 
     let Some(gpu) = testgpu::device("ambient specular") else {
         return;
@@ -1218,4 +1231,28 @@ fn without_depth_puts_the_light_around_in_the_rays_image() {
             "{x},{y}: {got}, want the estimate {want}"
         );
     }
+}
+
+#[test]
+fn ambient_defaults_to_the_light_estimate_and_only_an_explicit_zero_turns_it_off() {
+    let default = settings_with(&[]);
+    assert!(matches!(default.mode, Mode::Estimate(0.8)));
+    assert!(default.runs(Role::Resolve));
+    for text in ["0", "off", " 0 "] {
+        assert!(
+            !settings_with(&[("XTP_AMBIENT", text)]).runs(Role::Resolve),
+            "{text}"
+        );
+    }
+    assert!(matches!(
+        settings_with(&[("XTP_AMBIENT", " 1 ")]).mode,
+        Mode::Estimate(1.0)
+    ));
+    assert!(matches!(
+        settings_with(&[("XTP_AMBIENT", "constant:0.3")]).mode,
+        Mode::Constant(0.3)
+    ));
+    // An invalid value still leaves the title's output as it is, as before;
+    // the default is for the variable absent alone.
+    assert!(!settings_with(&[("XTP_AMBIENT", "bad")]).runs(Role::Resolve));
 }
