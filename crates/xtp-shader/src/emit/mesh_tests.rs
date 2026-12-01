@@ -683,7 +683,11 @@ fn vgpr_index_waterfall_translates_inside_a_divergent_mesh_branch() {
     assert!(!ops.contains("waveReadLaneFirst"), "{ops}");
     assert!(!ops.contains("barrier"), "{ops}");
     let (_, ops) = translate_flat_mesh(&p, RDNA);
-    assert!(ops.contains("waveReadLaneFirst"), "{ops}");
+    // The value-waterfall proof collapses on 64-lane hosts too: the same
+    // per-lane module as on a 32-lane host, no waveReadLaneFirst (its values
+    // are drawn and checked on the adapter by
+    // `vgpr_index_waterfall_draws_each_lanes_own_value_on_warp`).
+    assert!(!ops.contains("waveReadLaneFirst"), "{ops}");
 }
 
 #[test]
@@ -862,4 +866,702 @@ fn edge_flagged_triangles_draw_as_unflagged_ones() {
             texels.len()
         );
     }
+}
+
+/// A wave64 whole-wave reduction scan over VGPR `src_v` using VOP2 `opcode` and
+/// identity operand `ident` (with optional literal word), leaving the whole-wave
+/// result in SGPR `dst_s` (`after_restore`: read `v1` lane 63 after EXEC restore).
+/// Clobbers `s[16:17]`, `s18`, `v1`, `v2`, `v3`.
+fn mesh_reduction_scan(
+    opcode: u32,
+    ident: u32,
+    literal: Option<u32>,
+    src_v: u32,
+    dst_s: u32,
+    after_restore: bool,
+) -> Vec<u32> {
+    let op = opcode << 25;
+    let mut words = vec![
+        0xBE90_25C1, // s_or_saveexec_b64 s[16:17], -1
+        0xD501_0001,
+        (16 << 18) | ((256 + src_v) << 9) | ident, // v_cndmask_b32 v1, ident, src_v, s[16:17]
+    ];
+    words.extend(literal);
+    words.extend([
+        op | 0x0002_02FA,
+        0xFF01_1101, // v_<op> v1, v1, v1 row_shr:1
+        op | 0x0002_02FA,
+        0xFF01_1201, // row_shr:2
+        op | 0x0002_02FA,
+        0xFF01_1401, // row_shr:4
+        op | 0x0002_02FA,
+        0xFF01_1801, // row_shr:8
+        0xD778_0002,
+        0x0305_8301,         // v_permlanex16_b32 v2, v1, -1, -1
+        0x7E06_0200 | ident, // v_mov_b32 v3, ident
+    ]);
+    words.extend(literal);
+    words.extend([
+        0x7E06_02FA,
+        0xAF00_E402,      // v_mov_b32 v3, v2 row_mask:0xa
+        op | 0x0002_0701, // v_<op> v1, v1, v3
+        0xD760_0012,
+        0x0001_3F01,      // v_readlane_b32 s18, v1, 31
+        0xBEFE_0380,      // s_mov_b32 exec_lo, 0
+        0xBEFF_03C1,      // s_mov_b32 exec_hi, -1
+        op | 0x0002_0212, // v_<op> v1, s18, v1
+    ]);
+    if !after_restore {
+        words.extend([
+            0xD760_0000 | dst_s,
+            0x0001_7F01, // v_readlane_b32 dst_s, v1, 63
+            0xBEFE_0410, // s_mov_b64 exec, s[16:17]
+        ]);
+    } else {
+        words.extend([
+            0xBEFE_0410, // s_mov_b64 exec, s[16:17]
+            0xD760_0000 | dst_s,
+            0x0001_7F01, // v_readlane_b32 dst_s, v1, 63 (after EXEC restore)
+        ]);
+    }
+    words
+}
+
+/// A wave64 inclusive prefix sum over `src_v` (`v_add_nc_u32`), leaving each
+/// lane's prefix in `dst_v`. Clobbers `s[16:17]`, `s18`, `v1`, `v2`, `v3`.
+fn mesh_inclusive_prefix(src_v: u32, dst_v: u32) -> Vec<u32> {
+    vec![
+        0xBE90_25C1, // s_or_saveexec_b64 s[16:17], -1
+        0xD501_0001,
+        (16 << 18) | ((256 + src_v) << 9) | 0x80, // v_cndmask_b32 v1, 0, src_v, s[16:17]
+        0x4A02_02FA,
+        0xFF01_1101,
+        0x4A02_02FA,
+        0xFF01_1201,
+        0x4A02_02FA,
+        0xFF01_1401,
+        0x4A02_02FA,
+        0xFF01_1801,
+        0xD778_0002,
+        0x0305_8301,
+        0x7E06_0280,
+        0x7E06_02FA,
+        0xAF00_E402,
+        0x4A02_0701,
+        0xD760_0012,
+        0x0001_3F01,
+        0xBEFE_0380,
+        0xBEFF_03C1,
+        0x4A02_0212,
+        0xBEFE_0410,
+        0x7E00_0301 | (dst_v << 17), // v_mov_b32 dst_v, v1
+    ]
+}
+
+/// Prologue + strip export shared by the 128-lane wave64 mesh draw tests:
+/// computes `v0 = thread id t`, `v3 = console lane l`, `s2 = console wave w`,
+/// runs `body` (producing f32 attributes in `v10..v13`), and draws the 63 x 2
+/// vertex strip.
+fn strip_mesh_128(body: &[u32]) -> NativeProgram {
+    let mut words = vec![
+        0xD765_0000,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+        0xD766_0000,
+        0x0002_00C1, // v_mbcnt_hi_u32_b32 v0, -1, v0
+        0x7E06_0300, // v_mov_b32 v3, v0 (lane)
+        0x9382_FF03,
+        0x0004_0018, // s_bfe_u32 s2, s3, lit(0x00040018) (wave)
+        0xD746_0000,
+        0x0401_0C02, // v_lshl_add_u32 v0, s2, 6, v0 (thread)
+    ];
+    words.extend_from_slice(body);
+    words.extend([
+        0x2C0A_0081, // v_lshrrev_b32 v5, 1, v0
+        0x7E0A_0D05, // v_cvt_f32_u32 v5, v5
+        0x100A_0AFF,
+        0x3D02_0821, // v_mul_f32 v5, lit(2 / 63), v5
+        0x060A_0AF3, // v_add_f32 v5, -1.0, v5
+        0x360C_0081, // v_and_b32 v6, 1, v0
+        0x7E0C_0D06, // v_cvt_f32_u32 v6, v6
+        0x100C_0CF5, // v_mul_f32 v6, -2.0, v6
+        0x060C_0CF2, // v_add_f32 v6, 1.0, v6
+        0x7E0E_02F0, // v_mov_b32 v7, 0.5
+        0x7E10_02F2, // v_mov_b32 v8, 1.0
+        0xF800_08CF,
+        0x0807_0605, // exp pos0, v5, v6, v7, v8 done
+        0xF800_020F,
+        0x0D0C_0B0A, // exp param0, v10, v11, v12, v13
+        0x4A1C_0081, // v_add_nc_u32 v14, 1, v0
+        0x4A1E_0082, // v_add_nc_u32 v15, 2, v0
+        0xD76F_0009,
+        0x0401_150E, // v_lshl_or_b32 v9, v14, 10, v0
+        0xD76F_0009,
+        0x0425_290F, // v_lshl_or_b32 v9, v15, 20, v9
+        0x7D82_00FF,
+        0x0000_007D, // v_cmp_lt_u32 vcc, lit(125), v0
+        0x7E20_7081, // v_bfrev_b32 v16, 1
+        0x0212_2109, // v_cndmask_b32 v9, v9, v16, vcc
+    ]);
+    let mut p = mesh(&words, 128, 0);
+    let StageIo::Ms(ms) = &mut p.io else {
+        unreachable!()
+    };
+    ms.outputs = vec![VsOutput {
+        usage: Usage::Generic,
+        row: 1,
+        param: 0,
+        fp16: false,
+        pack2: false,
+    }];
+    p
+}
+
+/// Whole-wave reductions and prefix sums in a 128-lane wave64 mesh shader,
+/// drawn on the test adapter (WARP's 4-lane waves split each console wave into
+/// 16 host waves):
+/// * R: `WaveActiveSum(t + 1)` over all lanes (atomic group-shared path);
+/// * G: `WaveActiveMin(t + 100)` over lanes `l >= 10 + 5*w` (masked, with
+///   `v_readlane_b32` after the EXEC restore);
+/// * B: `WaveActiveSum_f32(float(t + 1))` (float tree reduction path);
+/// * A: `WavePrefixSum_u32(t + 1)` inclusive (Hillis-Steele prefix path).
+#[test]
+fn mesh_wave_reductions_draw_the_console_waves_values() {
+    let mut body = vec![
+        0x7E2A_0303, // v_mov_b32 v21, v3 (save console lane; scans clobber v3)
+        0x4A22_0081, // v_add_nc_u32 v17, 1, v0 (t + 1)
+        0x4A24_00FF,
+        0x0000_0064, // v_add_nc_u32 v18, 100, v0 (t + 100)
+        0x7E26_0D11, // v_cvt_f32_u32 v19, v17 (float(t + 1))
+    ];
+    // R: WaveActiveSum(v17) -> s5
+    body.extend(mesh_reduction_scan(37, 0x80, None, 17, 5, false));
+    // G: masked WaveActiveMin(v18) over lane >= 10 + 5*w -> s6 (post-restore read)
+    body.extend([
+        0x930C_8502, // s_mul_i32 s12, s2, 5
+        0x800C_8A0C, // s_add_u32 s12, s12, 10
+        SAVE_EXEC,
+        0x7DA6_2A0C, // v_cmpx_le_u32 exec, s12, v21 (lane >= 10 + 5*w)
+    ]);
+    body.extend(mesh_reduction_scan(19, 0xC1, None, 18, 6, true));
+    body.push(RESTORE_EXEC);
+    // B: WaveActiveSum_f32(v19) -> s7
+    body.extend(mesh_reduction_scan(3, 0x80, None, 19, 7, false));
+    // A: inclusive WavePrefixSum_u32(v17) -> v20
+    body.extend(mesh_inclusive_prefix(17, 20));
+    body.extend([
+        0x7E14_0C05, // v_cvt_f32_u32 v10, s5
+        0x7E16_0C06, // v_cvt_f32_u32 v11, s6
+        0x7E18_0207, // v_mov_b32 v12, s7 (already f32)
+        0x7E1A_0D14, // v_cvt_f32_u32 v13, v20
+    ]);
+    let prog = strip_mesh_128(&body);
+    // Must translate and validate on every host target.
+    for target in [NVIDIA, RDNA, WARP] {
+        let (_, ops) = translate_flat_mesh(&prog, target);
+        assert!(ops.contains("barrier"), "{target:?}: {ops}");
+        assert!(!ops.contains("waveActiveOp"), "{target:?}: {ops}");
+    }
+    let Some((target, _, texels)) = draw_flat(&prog, (63, 2)) else {
+        return;
+    };
+    let mut wrong = Vec::new();
+    for (n, got) in texels.iter().enumerate() {
+        let (k, row) = (n % 63, n / 63);
+        let t = (2 * k + row) as u32;
+        let w = t / 64;
+        let base = 64 * w;
+        let sum: u32 = (base..base + 64).map(|x| x + 1).sum();
+        let min = base + (10 + 5 * w) + 100;
+        let prefix: u32 = (base..=t).map(|x| x + 1).sum();
+        let want = [sum as f32, min as f32, sum as f32, prefix as f32];
+        if *got != want {
+            wrong.push(format!("texel ({k}, {row}), v {t}: {got:?}, not {want:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} texels wrong on {target:?}:\n{}",
+        wrong.len(),
+        texels.len(),
+        wrong[..wrong.len().min(16)].join("\n")
+    );
+}
+
+/// Float min/max and bitwise reductions in a 128-lane wave64 mesh shader, plus
+/// divergent non-waterfall wave reductions staying refused.
+#[test]
+fn mesh_wave_reductions_cover_float_minmax_bitwise_and_refuse_divergent() {
+    // Draw test: R = MinF(float(t) - 70.0), G = MaxF(float(t) - 70.0),
+    // B = Or(1 << (l % 16)), A = Xor(t + 1).
+    let mut body = vec![
+        0x7E22_0D00, // v_cvt_f32_u32 v17, v0
+        0x0622_22FF,
+        (-70.0f32).to_bits(), // v_add_f32 v17, -70.0, v17
+        0x3624_068F,          // v_and_b32 v18, 15, v3
+        0x3424_2481,          // v_lshlrev_b32 v18, 1, v18 -> wait: want 1 << v18!
+    ];
+    // Fix v18 = 1 << (l & 15): v_lshlrev_b32 v18, v18, 1 -> VOP3 0x314 or VOP2 with src0=v18, vsrc1=1?
+    // Use v_lshlrev_b32_e64 (VOP3 0x314): v18 = 1 << v18 (src0 = v18, src1 = 1 = 0x81).
+    body.pop();
+    body.extend([
+        0xD714_0012,
+        (0x81 << 9) | (256 + 18), // v_lshlrev_b32 v18, v18, 1
+        0x4A26_0081,              // v_add_nc_u32 v19, 1, v0
+    ]);
+    body.extend(mesh_reduction_scan(
+        15,
+        0xFF,
+        Some(f32::INFINITY.to_bits()),
+        17,
+        5,
+        false,
+    )); // MinF -> s5
+    body.extend(mesh_reduction_scan(
+        16,
+        0xFF,
+        Some(f32::NEG_INFINITY.to_bits()),
+        17,
+        6,
+        false,
+    )); // MaxF -> s6
+    body.extend(mesh_reduction_scan(28, 0x80, None, 18, 7, false)); // Or -> s7
+    body.extend(mesh_reduction_scan(29, 0x80, None, 19, 8, false)); // Xor -> s8
+    body.extend([
+        0x7E14_0205, // v_mov_b32 v10, s5
+        0x7E16_0206, // v_mov_b32 v11, s6
+        0x7E18_0C07, // v_cvt_f32_u32 v12, s7
+        0x7E1A_0C08, // v_cvt_f32_u32 v13, s8
+    ]);
+    let prog = strip_mesh_128(&body);
+    if let Some((target, _, texels)) = draw_flat(&prog, (63, 2)) {
+        for (n, got) in texels.iter().enumerate() {
+            let (k, row) = (n % 63, n / 63);
+            let t = (2 * k + row) as u32;
+            let w = t / 64;
+            let base = 64 * w;
+            let min_f = base as f32 - 70.0;
+            let max_f = (base + 63) as f32 - 70.0;
+            let xor: u32 = (base..base + 64).fold(0, |a, x| a ^ (x + 1));
+            let want = [min_f, max_f, 0xFFFF as f32, xor as f32];
+            assert_eq!(*got, want, "{target:?} texel ({k}, {row}) v {t}");
+        }
+    }
+    // Divergent wave reduction (not a waterfall): must stay refused.
+    let mut div = vec![
+        LANE[0],
+        LANE[1],
+        0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+    ];
+    let red = mesh_reduction_scan(19, 0xC1, None, 0, 5, false);
+    div.push(0xBF88_0000 | (red.len() as u32 + 1)); // s_cbranch_execz past red + v_mov
+    div.extend(red);
+    div.push(V_MOV_V9_S5);
+    div.push(0x88FE_0A7E); // s_or_b64 exec, exec, s[10:11]
+    let div_prog = mesh(&div, 128, 0);
+    assert_eq!(
+        refusal(&div_prog, NVIDIA),
+        Some("a wave reduction in a mesh shader")
+    );
+}
+
+/// Value-waterfall loops inside divergent branches of a 128-lane wave64 mesh
+/// shader, drawn on WARP (4-lane waves):
+/// * R: `v_readfirstlane_b32` + `v_cmp_eq_u32` + `s_and_saveexec_b64` +
+///   `v_movrels_b32` indexing `v[20..23]` with `idx = t & 3` inside `if (l >= 5)`;
+/// * G: `v_readfirstlane_b32` + `v_cmpx_eq_u32` + `s_andn2_wrexec_b64` +
+///   `v_movreld_b32` writing `v[20..23][idx] = t + 500` then reading back;
+/// * B: `WaveActiveMin` (`v_min_u32`) + `v_cmp_eq_u32` + `s_and_saveexec_b64` +
+///   `v_movrels_b32` waterfall inside `if (l >= 5)`.
+#[test]
+fn mesh_value_waterfalls_draw_each_lanes_value() {
+    let mut body = vec![
+        // Fill array v20..v23 with 1000*k + t (k = 0..3).
+        0x7E28_0300, // v_mov_b32 v20, v0
+        0x4A2A_00FF,
+        1000, // v_add_nc_u32 v21, 1000, v0
+        0x4A2C_00FF,
+        2000, // v_add_nc_u32 v22, 2000, v0
+        0x4A2E_00FF,
+        3000,        // v_add_nc_u32 v23, 3000, v0
+        0x3622_0083, // v_and_b32 v17, 3, v0 (idx = t & 3)
+        0x7E14_0280, // v_mov_b32 v10, 0 (R default for l < 5)
+        0x7E16_0280, // v_mov_b32 v11, 0 (G default)
+        0x7E18_0280, // v_mov_b32 v12, 0 (B default)
+        0x7E1A_02F2, // v_mov_b32 v13, 1.0
+        // Divergent branch: if (lane >= 5)
+        0x7D86_0685, // v_cmp_le_u32 vcc, 5, v3
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+    ];
+    let branch_at = body.len();
+    body.push(0); // s_cbranch_execz to restore (patched below)
+
+    // 1. Waterfall with v_readfirstlane_b32 + v_cmp_eq_u32 + s_and_saveexec_b64 + v_movrels_b32
+    body.extend([
+        0xBE8C_047E, // s_mov_b64 s[12:13], exec (save branch EXEC)
+        // loop1:
+        0x7E0A_0511, // v_readfirstlane_b32 s5, v17
+        0x7D84_2205, // v_cmp_eq_u32 vcc, s5, v17
+        0xBEFC_0305, // s_mov_b32 m0, s5 (scheduled before saveexec)
+        0xBE8E_246A, // s_and_saveexec_b64 s[14:15], vcc
+        0x7E14_8714, // v_movrels_b32 v10, v20
+        0x89FE_0E7E, // s_xor_b64 exec, exec, s[14:15]
+        0xBF89_FFF9, // s_cbranch_execnz loop1 (-7)
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+    ]);
+
+    // 2. Waterfall with WaveActiveMin (v_min_u32) + v_cmp_eq_u32 + v_movrels_b32
+    body.push(0xBE8C_047E); // s_mov_b64 s[12:13], exec
+    let loop2 = body.len();
+    body.extend(mesh_reduction_scan(19, 0xC1, None, 17, 6, false));
+    body.extend([
+        0x7D84_2206, // v_cmp_eq_u32 vcc, s6, v17
+        0xBE8E_246A, // s_and_saveexec_b64 s[14:15], vcc
+        0xBEFC_0306, // s_mov_b32 m0, s6
+        0x7E18_8714, // v_movrels_b32 v12, v20
+        0x89FE_0E7E, // s_xor_b64 exec, exec, s[14:15]
+    ]);
+    let back2 = (loop2 as isize - (body.len() as isize + 1)) as i16;
+    body.push(0xBF89_0000 | back2 as u16 as u32); // s_cbranch_execnz loop2
+    body.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+
+    // 3. Waterfall with v_cmpx_eq_u32 + s_andn2_wrexec_b64 + v_movreld_b32 + v_movrels_b32
+    body.extend([
+        0x4A24_00FF,
+        500,         // v_add_nc_u32 v18, 500, v0
+        0xBE8C_047E, // s_mov_b64 s[12:13], exec
+        // loop3:
+        0xBE8E_047E, // s_mov_b64 s[14:15], exec
+        0x7E0A_0511, // v_readfirstlane_b32 s5, v17
+        0x7DA4_2205, // v_cmpx_eq_u32 exec, s5, v17
+        0xBEFC_0305, // s_mov_b32 m0, s5
+        0x7E28_8512, // v_movreld_b32 v20, v18
+        0x7E16_8714, // v_movrels_b32 v11, v20
+        0xBE8E_3A0E, // s_andn2_wrexec_b64 s[14:15], s[14:15]
+        0xBF89_FFF8, // s_cbranch_execnz loop3 (-8)
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+    ]);
+
+    // Convert R, G, B to f32 inside the branch.
+    body.extend([
+        0x7E14_0D0A, // v_cvt_f32_u32 v10, v10
+        0x7E16_0D0B, // v_cvt_f32_u32 v11, v11
+        0x7E18_0D0C, // v_cvt_f32_u32 v12, v12
+    ]);
+    let skip_words = (body.len() - branch_at - 1) as u16;
+    body[branch_at] = 0xBF88_0000 | u32::from(skip_words);
+    body.push(0x88FE_0A7E); // s_or_b64 exec, exec, s[10:11]
+
+    let prog = strip_mesh_128(&body);
+    for target in [NVIDIA, RDNA, WARP] {
+        let (_, ops) = translate_flat_mesh(&prog, target);
+        assert!(
+            !ops.contains("barrier") && !ops.contains("waveReadLaneFirst"),
+            "{target:?}: collapsed waterfall needs no barrier or wave op: {ops}"
+        );
+    }
+    let Some((target, _, texels)) = draw_flat(&prog, (63, 2)) else {
+        return;
+    };
+    let mut wrong = Vec::new();
+    for (n, got) in texels.iter().enumerate() {
+        let (k, row) = (n % 63, n / 63);
+        let t = (2 * k + row) as u32;
+        let l = t % 64;
+        let want = if l >= 5 {
+            let v = (1000 * (t & 3) + t) as f32;
+            [v, (t + 500) as f32, v, 1.0]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
+        if *got != want {
+            wrong.push(format!("texel ({k}, {row}), v {t}: {got:?}, not {want:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} texels wrong on {target:?}:\n{}",
+        wrong.len(),
+        texels.len(),
+        wrong[..wrong.len().min(16)].join("\n")
+    );
+}
+
+/// Every unsound mutation of a divergent mesh value waterfall must stay refused.
+#[test]
+fn unsound_mesh_value_waterfalls_stay_refused() {
+    // Base divergent waterfall: inside `if (lane < 20)`, waterfall `v_movrels` on v0 & 3.
+    let base = |loop_body: &[u32], after_loop: &[u32]| -> NativeProgram {
+        let mut words = vec![
+            LANE[0],
+            LANE[1],
+            0x3602_0083, // v_and_b32 v1, 3, v0
+            0x7E04_0281, // v_mov_b32 v2, 1
+            0x7E06_0282, // v_mov_b32 v3, 2
+            0x7E08_0283, // v_mov_b32 v4, 3
+            0x7E0A_0284, // v_mov_b32 v5, 4
+            0x7E12_0280, // v_mov_b32 v9, 0
+            0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+            0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+        ];
+        let br = words.len();
+        words.push(0);
+        words.push(0xBE8C_047E); // s_mov_b64 s[12:13], exec
+        words.extend_from_slice(loop_body);
+        words.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+        words.extend_from_slice(after_loop);
+        words[br] = 0xBF88_0000 | ((words.len() - br - 1) as u32);
+        words.push(0x88FE_0A7E); // s_or_b64 exec, exec, s[10:11]
+        mesh(&words, 128, 0)
+    };
+    let good = [
+        0x7E0A_0501, // v_readfirstlane_b32 s5, v1
+        0x7D84_0205, // v_cmp_eq_u32 vcc, s5, v1
+        0xBE8E_246A, // s_and_saveexec_b64 s[14:15], vcc
+        0xBEFC_0305, // s_mov_b32 m0, s5
+        0x7E12_8702, // v_movrels_b32 v9, v2
+        0x89FE_0E7E, // s_xor_b64 exec, exec, s[14:15]
+        0xBF89_FFF9, // s_cbranch_execnz -7
+    ];
+    assert_eq!(refusal(&base(&good, &[]), NVIDIA), None);
+
+    // 1. Escaping scalar: reading `s5` after the loop observes the last pass's key.
+    assert!(
+        refusal(&base(&good, &[V_MOV_V9_S5]), NVIDIA).is_some_and(|w| w.starts_with(FIRST_LANE))
+    );
+
+    // 2. Non-scalar use of M0 before `s_and_saveexec_b64` (outside `selected`).
+    let unguarded_movrels = [
+        0x7E0A_0501, // v_readfirstlane_b32 s5, v1
+        0x7D84_0205, // v_cmp_eq_u32 vcc, s5, v1
+        0xBEFC_0305, // s_mov_b32 m0, s5
+        0x7E12_8702, // v_movrels_b32 v9, v2 (runs under `remaining`, not `selected`!)
+        0xBE8E_246A, // s_and_saveexec_b64 s[14:15], vcc
+        0x89FE_0E7E, // s_xor_b64 exec, exec, s[14:15]
+        0xBF89_FFF9, // s_cbranch_execnz -7
+    ];
+    assert!(
+        refusal(&base(&unguarded_movrels, &[]), NVIDIA).is_some_and(|w| w.starts_with(FIRST_LANE))
+    );
+
+    // 3. Loop-carried VGPR counter incremented before `s_and_saveexec_b64`.
+    let counter_in_preamble = [
+        0x4A12_1281, // v_add_nc_u32 v9, 1, v9 (counts passes waited!)
+        0x7E0A_0501, // v_readfirstlane_b32 s5, v1
+        0x7D84_0205, // v_cmp_eq_u32 vcc, s5, v1
+        0xBE8E_246A, // s_and_saveexec_b64 s[14:15], vcc
+        0xBEFC_0305, // s_mov_b32 m0, s5
+        0x7E0C_8702, // v_movrels_b32 v6, v2
+        0x4A12_1306, // v_add_nc_u32 v9, v6, v9
+        0x89FE_0E7E, // s_xor_b64 exec, exec, s[14:15]
+        0xBF89_FFF7, // s_cbranch_execnz -9
+    ];
+    assert!(
+        refusal(&base(&counter_in_preamble, &[]), NVIDIA)
+            .is_some_and(|w| w.starts_with(FIRST_LANE))
+    );
+
+    // 4. Retry drops waiting lanes (`s_mov_b64 exec, 0`).
+    let bad_retry = [
+        0x7E0A_0501,
+        0x7D84_0205,
+        0xBE8E_246A,
+        0xBEFC_0305,
+        0x7E12_8702,
+        0xBEFE_0480, // s_mov_b64 exec, 0 (drops waiting lanes!)
+        0xBF89_FFF9,
+    ];
+    assert!(refusal(&base(&bad_retry, &[]), NVIDIA).is_some_and(|w| w.starts_with(FIRST_LANE)));
+
+    // 5. Compare against a different VGPR (`v0` instead of `v1`).
+    let wrong_cmp = [
+        0x7E0A_0501, // v_readfirstlane_b32 s5, v1
+        0x7D84_0005, // v_cmp_eq_u32 vcc, s5, v0 (wrong VGPR!)
+        0xBE8E_246A,
+        0xBEFC_0305,
+        0x7E12_8702,
+        0x89FE_0E7E,
+        0xBF89_FFF9,
+    ];
+    assert!(refusal(&base(&wrong_cmp, &[]), NVIDIA).is_some_and(|w| w.starts_with(FIRST_LANE)));
+
+    // 6. VGPR write outside `selected` reading a loop-defined mask (`vcc`).
+    let cndmask_outside = [
+        0x7E0A_0501, // v_readfirstlane_b32 s5, v1
+        0x7D84_0205, // v_cmp_eq_u32 vcc, s5, v1
+        0xD501_0008,
+        (106 << 18) | (258 << 9) | 0x81, // v_cndmask_b32 v8, 1, v2, vcc (reads loop mask!)
+        0xBE8E_246A,                     // s_and_saveexec_b64 s[14:15], vcc
+        0xBEFC_0305,                     // s_mov_b32 m0, s5
+        0x7E12_8702,                     // v_movrels_b32 v9, v2
+        0x89FE_0E7E,                     // s_xor_b64 exec, exec, s[14:15]
+        0xBF89_FFF7,                     // s_cbranch_execnz -9
+    ];
+    assert!(
+        refusal(&base(&cndmask_outside, &[]), NVIDIA).is_some_and(|w| w.starts_with(FIRST_LANE))
+    );
+
+    // 7. Early `s_endpgm` inside the waterfall loop.
+    let early_end = [
+        0x7E0A_0501, // v_readfirstlane_b32 s5, v1
+        0x7D84_0205, // v_cmp_eq_u32 vcc, s5, v1
+        0xBE8E_246A, // s_and_saveexec_b64 s[14:15], vcc
+        0xBF88_0001, // s_cbranch_execz +1 (skip s_endpgm)
+        0xBF81_0000, // s_endpgm
+        0xBEFC_0305, // s_mov_b32 m0, s5
+        0x7E12_8702, // v_movrels_b32 v9, v2
+        0x89FE_0E7E, // s_xor_b64 exec, exec, s[14:15]
+        0xBF89_FFF7, // s_cbranch_execnz -9
+    ];
+    assert!(refusal(&base(&early_end, &[]), NVIDIA).is_some_and(|w| w.starts_with(FIRST_LANE)));
+
+    // 8. VGPR write under `retry` (`remaining & !selected`), even with no loop reads.
+    let write_under_retry = [
+        0x7E0A_0501, // v_readfirstlane_b32 s5, v1
+        0x7D84_0205, // v_cmp_eq_u32 vcc, s5, v1
+        0xBE8E_246A, // s_and_saveexec_b64 s[14:15], vcc
+        0xBEFC_0305, // s_mov_b32 m0, s5
+        0x7E12_8702, // v_movrels_b32 v9, v2
+        0x89FE_0E7E, // s_xor_b64 exec, exec, s[14:15] (EXEC = retry)
+        0x7E10_0285, // v_mov_b32 v8, 5 (runs for waiting lanes only)
+        0xBF89_FFF8, // s_cbranch_execnz -8
+    ];
+    assert!(
+        refusal(&base(&write_under_retry, &[0x4A12_1308]), NVIDIA)
+            .is_some_and(|w| w.starts_with(FIRST_LANE))
+    );
+
+    // 9. Scalar written on two arms inside `selected`, joined at a non-header
+    // phi inside the loop, and escaping the loop.
+    let joined_scalar_escape = [
+        0x7E0A_0501, // v_readfirstlane_b32 s5, v1
+        0x7D84_0205, // v_cmp_eq_u32 vcc, s5, v1
+        0xBE8E_246A, // s_and_saveexec_b64 s[14:15], vcc
+        0xBF06_8005, // s_cmp_eq_u32 s5, 0
+        0xBF85_0002, // s_cbranch_scc1 +2 (to s6 = 7)
+        0xBE86_0305, // s_mov_b32 s6, s5
+        0xBF82_0001, // s_branch +1 (to join)
+        0xBE86_0387, // s_mov_b32 s6, 7
+        // join: phi s6
+        0xBEFC_0305, // s_mov_b32 m0, s5
+        0x7E12_8702, // v_movrels_b32 v9, v2
+        0x89FE_0E7E, // s_xor_b64 exec, exec, s[14:15]
+        0xBF89_FFF4, // s_cbranch_execnz -12
+    ];
+    assert!(
+        refusal(&base(&joined_scalar_escape, &[0x7E12_0206]), NVIDIA)
+            .is_some_and(|w| w.starts_with(FIRST_LANE))
+    );
+
+    // 10. Two independent `WaveActiveMin` picks combined in one compare set:
+    // no single lane is guaranteed to hold both minima simultaneously.
+    let mut two_mins = Vec::new();
+    two_mins.extend(mesh_reduction_scan(19, 0xC1, None, 1, 5, false)); // MinU(v1) -> s5
+    two_mins.extend(mesh_reduction_scan(19, 0xC1, None, 2, 6, false)); // MinU(v2) -> s6
+    two_mins.extend([
+        0x7D84_0205, // v_cmp_eq_u32 vcc, s5, v1
+        0xD4C2_0008,
+        (258 << 9) | 6, // v_cmp_eq_u32 s[8:9], s6, v2 (VOP3 opcode 0xC2)
+        0x87EA_086A,    // s_and_b64 vcc, vcc, s[8:9]
+        0xBE8E_246A,    // s_and_saveexec_b64 s[14:15], vcc
+        0xBEFC_0305,    // s_mov_b32 m0, s5
+        0x7E12_8702,    // v_movrels_b32 v9, v2
+        0x89FE_0E7E,    // s_xor_b64 exec, exec, s[14:15]
+    ]);
+    let back = -(two_mins.len() as i16 + 1);
+    two_mins.push(0xBF89_0000 | back as u16 as u32);
+    assert_eq!(
+        refusal(&base(&two_mins, &[]), NVIDIA),
+        Some("a wave reduction in a mesh shader")
+    );
+}
+
+/// Exclusive integer prefix sum and inclusive float prefix sum in a 128-lane
+/// wave64 mesh shader, drawn on the test adapter (WARP).
+#[test]
+fn mesh_exclusive_and_float_prefixes_draw_the_console_waves_values() {
+    let body = vec![
+        0x4A22_0081, // v_add_nc_u32 v17, 1, v0 (t + 1)
+        0x7E26_0D11, // v_cvt_f32_u32 v19, v17 (float(t + 1))
+        // Exclusive u32 prefix sum of v17 -> v20:
+        0xBE90_25C1, // s_or_saveexec_b64 s[16:17], -1
+        0xD501_0004,
+        (16 << 18) | ((256 + 17) << 9) | 0x80, // v_cndmask_b32 v4, 0, v17, s[16:17]
+        0x7E02_0304,                           // v_mov_b32 v1, v4
+        0x4A02_02FA,
+        0xFF01_1101,
+        0x4A02_02FA,
+        0xFF01_1201,
+        0x4A02_02FA,
+        0xFF01_1401,
+        0x4A02_02FA,
+        0xFF01_1801,
+        0xD778_0002,
+        0x0305_8301,
+        0x7E06_0280,
+        0x7E06_02FA,
+        0xAF00_E402,
+        0x4A02_0701,
+        0xD760_0012,
+        0x0001_3F01,
+        0xBEFE_0380,
+        0xBEFF_03C1,
+        0x4A02_0212,
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1 (all 64 lanes for subtraction)
+        0x4C02_0901, // v_sub_nc_u32 v1, v1, v4 (exclusive)
+        0xBEFE_0410, // s_mov_b64 exec, s[16:17]
+        0x7E28_0301, // v_mov_b32 v20, v1
+        // Inclusive f32 prefix sum of v19 -> v21:
+        0xBE90_25C1,
+        0xD501_0001,
+        (16 << 18) | ((256 + 19) << 9) | 0x80,
+        0x0602_02FA,
+        0xFF01_1101,
+        0x0602_02FA,
+        0xFF01_1201,
+        0x0602_02FA,
+        0xFF01_1401,
+        0x0602_02FA,
+        0xFF01_1801,
+        0xD778_0002,
+        0x0305_8301,
+        0x7E06_0280,
+        0x7E06_02FA,
+        0xAF00_E402,
+        0x0602_0701,
+        0xD760_0012,
+        0x0001_3F01,
+        0xBEFE_0380,
+        0xBEFF_03C1,
+        0x0602_0212,
+        0xBEFE_0410,
+        0x7E2A_0301, // v_mov_b32 v21, v1
+        0x7E14_0D14, // v_cvt_f32_u32 v10, v20 (R = exclusive u32 prefix)
+        0x7E16_0315, // v_mov_b32 v11, v21 (G = inclusive f32 prefix)
+        0x7E18_0280, // v_mov_b32 v12, 0
+        0x7E1A_02F2, // v_mov_b32 v13, 1.0
+    ];
+    let prog = strip_mesh_128(&body);
+    let Some((target, _, texels)) = draw_flat(&prog, (63, 2)) else {
+        return;
+    };
+    for (n, got) in texels.iter().enumerate() {
+        let (k, row) = (n % 63, n / 63);
+        let t = (2 * k + row) as u32;
+        let base = 64 * (t / 64);
+        let excl: u32 = (base..t).map(|x| x + 1).sum();
+        let incl: u32 = (base..=t).map(|x| x + 1).sum();
+        let want = [excl as f32, incl as f32, 0.0, 1.0];
+        assert_eq!(*got, want, "{target:?} texel ({k}, {row}) v {t}");
+    }
+    // A post-restore `v_readlane_b32` of an AddU reduction uses only the atomic
+    // `first_lane` slots and does not emit an unused prefix scan on `wave_red`.
+    let mut post_only = vec![0x4A22_0081]; // v_add_nc_u32 v17, 1, v0
+    post_only.extend(mesh_reduction_scan(37, 0x80, None, 17, 5, true));
+    post_only.push(V_MOV_V9_S5);
+    let (_, ops) = translate(&mesh(&post_only, 128, 0), &empty(), NVIDIA).unwrap();
+    assert!(
+        !ops.contains("wave_red"),
+        "post-restore AddU read must not allocate wave_red: {ops}"
+    );
 }

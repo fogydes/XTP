@@ -891,6 +891,7 @@ impl<'a> Lower<'a> {
             && !self.s.pixel
             && (!(self.console_cf && self.split) || self.s.m.paired_lanes())
             && !self.mesh_halves()
+            && !(self.s.mesh.is_some() && !self.sections.is_empty())
             && self.s.lds_dwords + 2
                 <= if self.s.mesh.is_some() {
                     super::mesh::MESH_LDS_DWORDS
