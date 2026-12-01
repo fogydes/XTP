@@ -7305,7 +7305,6 @@ pub(crate) mod tests {
         c[k as usize]
     }
 
-    #[path = "../../shadow_gate_tests.rs"]
     mod gate;
 
     /// Runs `body` in a process of its own: the test binary again, with
