@@ -789,6 +789,78 @@ fn min_light_lifts_dark_estimate_without_affecting_bright_scenes() {
 }
 
 #[test]
+fn neutral_probe_settings() {
+    for text in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("-1"),
+        Some("NaN"),
+        Some("inf"),
+        Some("bad"),
+        Some("constant:0.3"),
+    ] {
+        let settings = Settings::read(|name| {
+            (name == "XTP_PROBE_NEUTRAL").then(|| text.unwrap_or_default().to_owned())
+        });
+        assert_eq!(settings.neutral, None, "{text:?}");
+    }
+    assert_eq!(
+        settings_with(&[("XTP_PROBE_NEUTRAL", " 0.3 ")]).neutral,
+        Some(0.3)
+    );
+    // Capped at 2.
+    assert_eq!(
+        settings_with(&[("XTP_PROBE_NEUTRAL", "100")]).neutral,
+        Some(2.0)
+    );
+}
+
+#[test]
+fn neutral_probe_replaces_the_light_within_its_size() {
+    let Some(gpu) = testgpu::device("ambient neutral") else {
+        return;
+    };
+    let scene = Scene::new(&gpu.device);
+    let list = gpu.new_list().unwrap();
+    scene.prepare(&list);
+    scene.clear_light(&list, 0xdead_beef);
+    let neutral = Neutral {
+        image: Texture {
+            handle: scene.gpu_at(LIGHT),
+            resource: scene.light.clone(),
+        },
+        width: 7,
+        height: 1,
+        level: 0.3,
+    };
+    assert!(neutral_after(&list, &neutral));
+    let read = Readback::copy(&gpu, &list, &scene.light);
+    list.close();
+    gpu.execute(&[&list]);
+    gpu.drain();
+
+    let rgb = |word: u32| {
+        let scale = 2.0f32.powi((word >> 27) as i32 - 24);
+        [word & 511, (word >> 9) & 511, (word >> 18) & 511].map(|m| m as f32 * scale)
+    };
+    for x in 0..7 {
+        let channels = rgb(read.word(x, 0, 0));
+        for (got, want) in channels.into_iter().zip([0.3, 0.294, 0.282]) {
+            assert!(
+                (got - want).abs() < 0.002,
+                "x {x}: {channels:?}, want {want}"
+            );
+        }
+    }
+    assert_eq!(
+        read.word(7, 0, 0),
+        0xdead_beef,
+        "texels past the declared size stay as they were"
+    );
+}
+
+#[test]
 fn specular_settings_and_sky_cap() {
     assert_eq!(settings_with(&[]).specular, None);
     assert_eq!(

@@ -95,6 +95,7 @@ struct Settings {
     floor: f32,
     min_light: f32,
     specular: Option<(f32, f32)>,
+    neutral: Option<f32>,
 }
 
 impl Settings {
@@ -103,6 +104,8 @@ impl Settings {
     /// XTP_AMBIENT_AIR sets a positive cap multiplier in estimate mode.
     /// XTP_AMBIENT_LAMPS sets a positive per-sample cap multiple of the slow
     /// frame mean in estimate mode (bounded by 20).
+    /// XTP_PROBE_NEUTRAL sets a positive light level (capped at 2) that
+    /// replaces the resolve's light with neutral irradiance.
     fn read(get: impl Fn(&str) -> Option<String>) -> Self {
         let number = |name| get(name).as_deref().and_then(positive).unwrap_or_default();
         Self {
@@ -118,6 +121,7 @@ impl Settings {
                 let sky = parts.next().and_then(positive).unwrap_or_default().min(1.0);
                 Some((share, sky))
             }),
+            neutral: get("XTP_PROBE_NEUTRAL").as_deref().and_then(parse_neutral),
         }
     }
 
@@ -269,6 +273,44 @@ pub(crate) struct Bound {
     pub(crate) size: [u32; 3],
 }
 
+/// `XTP_PROBE_NEUTRAL=<level>`: a positive light level, capped at 2, that
+/// replaces the resolve's light with neutral irradiance where the estimate
+/// would carry the probes' stale colour.
+fn parse_neutral(value: &str) -> Option<f32> {
+    positive(value).map(|level| level.min(2.0))
+}
+
+/// The resolve's light image, for the neutral probe replacement, decided
+/// while a dispatch's views are resolved so that it can run even when the
+/// estimate's depth was not found among its tables.
+pub(crate) struct Neutral {
+    pub(crate) image: Texture,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) level: f32,
+}
+
+/// A neutral replacement for the resolve's light, when asked for and the
+/// stand-in is on. The image must be the validated 2D R32_UINT light of a
+/// resolve dispatch, seen whole at mip zero.
+pub(crate) fn neutral_target(image: &Texture, width: u64, height: u32) -> Option<Neutral> {
+    let config = CONFIGURATION.get()?;
+    if config.settings.mode == Mode::Off {
+        return None;
+    }
+    let level = config.settings.neutral?;
+    let width = u32::try_from(width).ok()?;
+    (width > 0 && height > 0).then(|| Neutral {
+        image: Texture {
+            handle: image.handle,
+            resource: image.resource.clone(),
+        },
+        width,
+        height,
+        level,
+    })
+}
+
 const SOURCE: &str = include_str!("ambient.hlsl");
 const CELL_BYTES: u64 = (2 * 64 * 36 + 2) * 16;
 const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
@@ -286,7 +328,10 @@ struct Passes {
 }
 
 fn compile(part: &str, entry: PCSTR) -> Result<ID3DBlob> {
-    let source = format!("#define {part}\n{SOURCE}");
+    compile_source(part, &format!("#define {part}\n{SOURCE}"), entry)
+}
+
+fn compile_source(label: &str, source: &str, entry: PCSTR) -> Result<ID3DBlob> {
     let mut code = None;
     let mut errors = None;
     // SAFETY: the source and names live through the call, and the output slots are ours.
@@ -314,7 +359,7 @@ fn compile(part: &str, entry: PCSTR) -> Result<ID3DBlob> {
                     errors.GetBufferSize(),
                 )
             };
-            tracing::warn!(part, message = %String::from_utf8_lossy(bytes), "ambient shader compilation failed");
+            tracing::warn!(part = label, message = %String::from_utf8_lossy(bytes), "ambient shader compilation failed");
         }
         return Err(error);
     }
@@ -584,6 +629,100 @@ impl Passes {
         }
         true
     }
+}
+
+const NEUTRAL_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=3, b0), DescriptorTable(UAV(u0, flags=DESCRIPTORS_VOLATILE))"
+cbuffer Set : register(b0) { float level; uint width; uint height; };
+RWTexture2D<uint> light : register(u0);
+uint pack(float3 c) {
+    float peak = max(c.r, max(c.g, c.b));
+    int exponent = max(-16, int(floor(log2(max(peak, 1e-9))))) + 1;
+    float scale = exp2(float(exponent - 9));
+    uint3 m = uint3(floor(c / scale + 0.5));
+    if (max(m.r, max(m.g, m.b)) > 511) {
+        exponent++; scale *= 2; m = uint3(floor(c / scale + 0.5));
+    }
+    return (uint(exponent + 15) << 27) | m.r | (m.g << 9) | (m.b << 18);
+}
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void neutral(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    light[at.xy] = pack(float3(1.0, 0.98, 0.94) * level);
+}
+"#;
+
+struct NeutralPass {
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+}
+
+fn make_neutral(device: &ID3D12Device) -> Result<NeutralPass> {
+    let code = compile_source("neutral", NEUTRAL_SOURCE, s!("neutral"))?;
+    // SAFETY: the blob contains the shader's own root signature.
+    let root: ID3D12RootSignature = unsafe {
+        let bytes =
+            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        device.CreateRootSignature(0, bytes)?
+    };
+    // SAFETY: the root signature and bytecode live through PSO creation.
+    let pipeline = unsafe {
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: ManuallyDrop::new(std::mem::transmute_copy(&root)),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: code.GetBufferPointer(),
+                BytecodeLength: code.GetBufferSize(),
+            },
+            ..Default::default()
+        };
+        device.CreateComputePipelineState(&desc)
+    }?;
+    Ok(NeutralPass { root, pipeline })
+}
+
+/// Replaces the resolve's packed diffuse light with neutral irradiance
+/// (`XTP_PROBE_NEUTRAL=<level>`), right after the title's resolve dispatch.
+/// The replacement has no depth dependency, so it runs even when the
+/// estimate's depth was not found among the dispatch's tables. False records
+/// nothing: not asked for, or the pass did not build.
+pub(crate) fn neutral_after(list: &HostList, neutral: &Neutral) -> bool {
+    static PASS: OnceLock<Option<NeutralPass>> = OnceLock::new();
+    let Some(pass) = PASS
+        .get_or_init(|| {
+            make_neutral(&host()?.device)
+                .inspect_err(|error| tracing::warn!(%error, "neutral probe light unavailable"))
+                .ok()
+        })
+        .as_ref()
+    else {
+        return false;
+    };
+    list.keep(&neutral.image.resource);
+    let words = [neutral.level.to_bits(), neutral.width, neutral.height];
+    let l = &list.list;
+    // SAFETY: an open list with the title's heap bound; the title's resolve
+    // has just written this image through the view, so its texture is in the
+    // state the view needs; the resource is kept for the submission.
+    unsafe {
+        l.ResourceBarrier(&[uav_barrier_for(&neutral.image.resource)]);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, neutral.image.handle);
+        l.SetPipelineState(&pass.pipeline);
+        l.Dispatch(neutral.width.div_ceil(8), neutral.height.div_ceil(8), 1);
+        l.ResourceBarrier(&[uav_barrier_for(&neutral.image.resource)]);
+    }
+    static SAID: OnceLock<()> = OnceLock::new();
+    SAID.get_or_init(|| {
+        tracing::info!(
+            level = neutral.level,
+            width = neutral.width,
+            height = neutral.height,
+            "neutral probe light recorded (XTP_PROBE_NEUTRAL)"
+        );
+    });
+    true
 }
 
 /// Records after a successful title dispatch. True means the caller must

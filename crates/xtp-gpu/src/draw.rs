@@ -221,6 +221,10 @@ pub(crate) struct State {
     tlas_at_submission: Vec<(u64, u32)>,
     /// Validated host views for a post-dispatch ambient pass, if needed.
     ambient: Option<crate::ambient::Bound>,
+    /// The resolve's light image for the neutral probe replacement, decided
+    /// while the ambient views were resolved, so it can run even when they
+    /// were refused for want of a depth.
+    ambient_neutral: Option<crate::ambient::Neutral>,
     /// The title's graphics and compute root signatures, for
     /// [`State::set_root_signature`].
     title_roots: [usize; 2],
@@ -1990,6 +1994,7 @@ impl State {
     ) -> Result<(), &'static str> {
         self.tlas_at_submission.clear();
         self.ambient = None;
+        self.ambient_neutral = None;
         #[cfg(feature = "diagnostics")]
         list.twin_reader(&p.name);
         // Depth planes whose twins shaders of the list wrote are drawn
@@ -3535,12 +3540,27 @@ impl State {
         }
         list.mark_uav_dirty_for_bind();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
-        if ![x, y, z].contains(&0)
-            && let Some(bound) = self.ambient.take()
-            && crate::ambient::after(list, &bound)
-        {
-            self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+        if ![x, y, z].contains(&0) {
+            // The neutral probe replacement first: it runs even when the
+            // ambient passes' views were refused, and where it records, the
+            // estimate passes do not (the replacement stands in for the
+            // resolve's light whole). When it cannot record, the estimate's
+            // own views still stand.
+            let bound = self.ambient.take();
+            let mut ran = match self.ambient_neutral.take() {
+                Some(neutral) => crate::ambient::neutral_after(list, &neutral),
+                None => false,
+            };
+            if !ran
+                && let Some(bound) = bound
+                && crate::ambient::after(list, &bound)
+            {
+                ran = true;
+            }
+            if ran {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
         }
         #[cfg(feature = "diagnostics")]
         meshes.ran();
@@ -3550,15 +3570,21 @@ impl State {
     /// remapped into the heap's dynamic slots. Only the expected view kinds
     /// and base subresources can be used by the ambient passes.
     fn ambient_views(
-        &self,
+        &mut self,
         program: crate::ambient::Program,
         used: &[UsedResource],
         made: &[(u8, u32)],
     ) -> Option<crate::ambient::Bound> {
-        match self.resolve_ambient_views(program, used, made) {
-            Ok(bound) => Some(bound),
-            Err(reason) => ambient_refused(program.role, &reason),
-        }
+        let outcome = self.resolve_ambient_views(program, used, made);
+        let (bound, neutral) = match outcome {
+            Ok((bound, neutral)) => (Some(bound), neutral),
+            Err((reason, neutral)) => {
+                ambient_refused(program.role, &reason)?;
+                (None, neutral)
+            }
+        };
+        self.ambient_neutral = neutral;
+        bound
     }
 
     fn resolve_ambient_views(
@@ -3566,7 +3592,10 @@ impl State {
         program: crate::ambient::Program,
         used: &[UsedResource],
         made: &[(u8, u32)],
-    ) -> Result<crate::ambient::Bound, String> {
+    ) -> Result<
+        (crate::ambient::Bound, Option<crate::ambient::Neutral>),
+        (String, Option<crate::ambient::Neutral>),
+    > {
         use crate::ambient::{Bound, Role, Texture};
         use crate::descriptor::host::{fits, srv_desc, uav_desc};
         use windows::Win32::Graphics::Dxgi::Common::*;
@@ -3633,7 +3662,7 @@ impl State {
                 _ => None,
             });
             if !layer.is_some_and(|l| program.layout.reflection_layers.contains(&l)) {
-                return Err(format!("reflection layer {layer:?} skipped"));
+                return Err((format!("reflection layer {layer:?} skipped"), None));
             }
         }
         let slot = match program.role {
@@ -3642,9 +3671,10 @@ impl State {
             Role::Air => program.layout.air,
             Role::Specular => program.layout.specular,
         };
-        let (image, view_kind, desc) = entry(slot, ResourceType::Uav)?;
+        let (image, view_kind, desc) =
+            entry(slot, ResourceType::Uav).map_err(|reason| (reason, None))?;
         let View::Unordered(_, _, words) = view_kind else {
-            return Err("the image is not an unordered view".to_owned());
+            return Err(("the image is not an unordered view".to_owned(), None));
         };
         let expected = match program.role {
             Role::Resolve => DXGI_FORMAT_R32_UINT,
@@ -3653,11 +3683,14 @@ impl State {
         let mut view = words.as_ref().map(uav_desc);
         let fit = fits(&image.resource, view.as_mut().map(|v| &mut v.Format), true);
         if !fit || view.as_ref().map_or(desc.Format, |v| v.Format) != expected {
-            return Err(format!(
-                "image format: resource {} view {:?} fits {fit}, expected {}",
-                desc.Format.0,
-                view.as_ref().map(|v| v.Format.0),
-                expected.0
+            return Err((
+                format!(
+                    "image format: resource {} view {:?} fits {fit}, expected {}",
+                    desc.Format.0,
+                    view.as_ref().map(|v| v.Format.0),
+                    expected.0
+                ),
+                None,
             ));
         }
         let volume = program.role == Role::Air;
@@ -3686,11 +3719,19 @@ impl State {
                 })
         };
         if !shape_ok {
-            return Err(format!(
-                "image shape: dimension {} depth {}",
-                desc.Dimension.0, desc.DepthOrArraySize
+            return Err((
+                format!(
+                    "image shape: dimension {} depth {}",
+                    desc.Dimension.0, desc.DepthOrArraySize
+                ),
+                None,
             ));
         }
+        // The neutral probe replacement is decided here, before the depth
+        // lookup: it has none, and runs even when that lookup fails.
+        let neutral = (program.role == Role::Resolve)
+            .then(|| crate::ambient::neutral_target(&image, desc.Width, desc.Height))
+            .flatten();
         // The resolve's depth: the layout's entry if it is a single-sample
         // depth view of the light's size, else the first other shader view
         // of the dispatch's tables that is (its tables also hold a stencil
@@ -3762,8 +3803,11 @@ impl State {
                     let Some((at, depth)) =
                         others.find_map(|at| depth_at(at).ok().map(|depth| (at, depth)))
                     else {
-                        return Err(format!(
-                            "no depth view among the dispatch's tables (preferred: {preferred_reason})"
+                        return Err((
+                            format!(
+                                "no depth view among the dispatch's tables (preferred: {preferred_reason})"
+                            ),
+                            neutral,
                         ));
                     };
                     static SAID: std::sync::Once = std::sync::Once::new();
@@ -3793,16 +3837,21 @@ impl State {
         } else {
             (None, desc.Width, desc.Height)
         };
-        Ok(Bound {
-            role: program.role,
-            image,
-            depth,
-            size: [
-                u32::try_from(width).map_err(|_| format!("image width {width} exceeds u32"))?,
-                height,
-                u32::from(desc.DepthOrArraySize),
-            ],
-        })
+        let width = match u32::try_from(width) {
+            Ok(width) => width,
+            Err(_) => {
+                return Err((format!("image width {width} exceeds u32"), neutral));
+            }
+        };
+        Ok((
+            Bound {
+                role: program.role,
+                image,
+                depth,
+                size: [width, height, u32::from(desc.DepthOrArraySize)],
+            },
+            neutral,
+        ))
     }
 
     /// Counts a dispatch that does not run; the next one of the list that
