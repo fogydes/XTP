@@ -773,6 +773,31 @@ mod tests {
         assert_eq!(spare_room(64 * MIB, &[100 * MIB]), 0);
     }
 
+    #[test]
+    fn the_trim_age_is_read_in_seconds_and_kept_to_its_bounds() {
+        assert_eq!(parse_secs(None), 30);
+        assert_eq!(parse_secs(Some("  ")), 30);
+        assert_eq!(parse_secs(Some("not a number")), 30);
+        assert_eq!(parse_secs(Some("30")), 30);
+        assert_eq!(parse_secs(Some("4")), 5);
+        assert_eq!(parse_secs(Some("3600")), 3600);
+        assert_eq!(parse_secs(Some("7200")), 3600);
+        assert_eq!(parse_secs(Some("-1")), 30);
+    }
+
+    #[test]
+    fn a_spare_is_kept_while_younger_than_the_trim_age() {
+        // Off: however old, kept.
+        assert!(keeps_spare(false, 0, 10 * 60 * 1000));
+        // Freshly parked, and just under the age.
+        assert!(keeps_spare(true, 1000, 1000));
+        assert!(keeps_spare(true, 1000, 1000 + 30_000 - 1));
+        // One millisecond past the age: dropped.
+        assert!(!keeps_spare(true, 1000, 1000 + 30_000));
+        // A clock gone backwards never drops.
+        assert!(keeps_spare(true, 2000, 1000));
+    }
+
     /// A hazard question is asked once per submission and its answer kept
     /// for the same range ([`Batch::hazard`]): a later step asking the
     /// same question is answered from the memo, without the timeline's
@@ -2138,12 +2163,44 @@ struct Retired {
 unsafe impl Send for Retired {}
 
 /// Allocators, preludes and scratch chunks whose submissions finished,
-/// for lists reset while they run (dozens per world frame).
-static SPARE_ALLOCATORS: Mutex<Vec<ID3D12CommandAllocator>> = Mutex::new(Vec::new());
-static SPARE_PRELUDES: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
+/// for lists reset while they run (dozens per world frame), with the
+/// milliseconds they were parked at ([`allocator_trim`]).
+static SPARE_ALLOCATORS: Mutex<Vec<(u64, ID3D12CommandAllocator)>> = Mutex::new(Vec::new());
+static SPARE_PRELUDES: Mutex<Vec<(u64, Prelude)>> = Mutex::new(Vec::new());
 static SPARE_SCRATCH: Mutex<Vec<(ID3D12Resource, usize, u64)>> = Mutex::new(Vec::new());
 /// Spares kept of each kind at most.
 const SPARES: usize = 256;
+
+/// Whether spares parked longer than [`allocator_trim_s`] are dropped when
+/// a list is reset (`XTP_ALLOCATOR_TRIM`, on by default: a pure memory
+/// release). The memory one heavy loading frame had the driver grow in
+/// them stays held otherwise, however long nothing uses it.
+fn allocator_trim() -> bool {
+    static ON: std::sync::LazyLock<xtp_core::ab::Switch<bool>> =
+        std::sync::LazyLock::new(|| xtp_core::ab::switch("XTP_ALLOCATOR_TRIM", true));
+    ON.get()
+}
+
+/// How old a spare is dropped past, in milliseconds, from the setting's
+/// text (`XTP_ALLOCATOR_TRIM_S`): 30 s when unset or not a number, else
+/// the asked seconds kept to 5 to 3600.
+fn allocator_trim_s() -> u64 {
+    static S: OnceLock<u64> = OnceLock::new();
+    *S.get_or_init(|| 1000 * parse_secs(std::env::var("XTP_ALLOCATOR_TRIM_S").ok().as_deref()))
+}
+
+/// [`allocator_trim_s`]'s seconds from its text: 30 when unset or not a
+/// number, else the asked count kept to 5 to 3600.
+fn parse_secs(text: Option<&str>) -> u64 {
+    text.and_then(|t| t.trim().parse::<u64>().ok())
+        .map_or(30, |s| s.clamp(5, 3600))
+}
+
+/// Whether a spare parked at `parked` is kept at `now`: [`allocator_trim`]
+/// off, or it is younger than [`allocator_trim_s`].
+fn keeps_spare(trim: bool, parked: u64, now: u64) -> bool {
+    !trim || now.saturating_sub(parked) < allocator_trim_s()
+}
 
 /// MiB of spare scratch chunks kept at most, from the setting's text: 64
 /// when unset or not a number, else the asked count up to 4096 (`0` keeps
@@ -2243,13 +2300,20 @@ impl Retired {
             drop(self);
             return;
         }
+        // Spares of a heavy loading frame the world never takes again hold
+        // the driver's memory for them for good ([`allocator_trim`]).
+        if allocator_trim() {
+            let now = now_ms();
+            pool(&SPARE_ALLOCATORS).retain(|&(parked, _)| keeps_spare(true, parked, now));
+            pool(&SPARE_PRELUDES).retain(|&(parked, _)| keeps_spare(true, parked, now));
+        }
         // SAFETY: nothing running uses the allocators any more.
         unsafe {
-            if self.allocator.Reset().is_ok() && pool(&SPARE_ALLOCATORS).len() < SPARES {
-                pool(&SPARE_ALLOCATORS).push(self.allocator);
+            if pool(&SPARE_ALLOCATORS).len() < SPARES && self.allocator.Reset().is_ok() {
+                pool(&SPARE_ALLOCATORS).push((now_ms(), self.allocator));
             }
-            if self.prelude.0.Reset().is_ok() && pool(&SPARE_PRELUDES).len() < SPARES {
-                pool(&SPARE_PRELUDES).push(self.prelude);
+            if pool(&SPARE_PRELUDES).len() < SPARES && self.prelude.0.Reset().is_ok() {
+                pool(&SPARE_PRELUDES).push((now_ms(), self.prelude));
             }
         }
         let mut spare = pool(&SPARE_SCRATCH);
@@ -2835,7 +2899,7 @@ impl Host {
 
     /// A command allocator nothing runs from: a spare, or a new one.
     fn fresh_allocator(&self) -> Option<ID3D12CommandAllocator> {
-        let spare = pool(&SPARE_ALLOCATORS).pop();
+        let spare = pool(&SPARE_ALLOCATORS).pop().map(|(_, spare)| spare);
         spare.or_else(|| {
             // SAFETY: plain object creation.
             let made = unsafe {
@@ -2848,7 +2912,7 @@ impl Host {
 
     /// A closed prelude list and its allocator, nothing running from them.
     fn fresh_prelude(&self) -> Option<Prelude> {
-        let spare = pool(&SPARE_PRELUDES).pop();
+        let spare = pool(&SPARE_PRELUDES).pop().map(|(_, spare)| spare);
         if spare.is_some() {
             return spare;
         }

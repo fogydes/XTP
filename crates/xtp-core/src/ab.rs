@@ -53,6 +53,7 @@ pub const SWITCHES: &[&str] = &[
     "XTP_PIPELINE_LOW_PRIORITY",
     "XTP_WORKING_SET_HOLD",
     "XTP_WC_NO_BACK",
+    "XTP_ALLOCATOR_TRIM",
 ];
 
 /// Switches read once, when shaders are translated or pipelines made,
