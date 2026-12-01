@@ -208,6 +208,37 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef BOUND
+RWTexture2D<float3> reflected : register(u0);
+// The rays' image where the scene's depth was not among the program's tables
+// (no point, no normal, so no reflected direction): each texel takes the
+// light the points gathered around the surface seen there (whatever its
+// direction; `strength` carries whether any were), and the room's slow mean
+// before any were gathered. `level` is the share, `constant` the share of
+// the title's sky kept, made no brighter than that.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void bound_light(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float3 found = cells[CELLS].rgb;
+    if (strength > 0.0) {
+        uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+        uint at0 = (q.y * PX + q.x) * 3;
+        float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        found = lerp(seen_there, found, 0.2);
+    }
+    found *= level;
+    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    float3 was = reflected[at.xy];
+    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    float has = dot(was, LUMA);
+    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
+    reflected[at.xy] = lerp(found, was, constant);
+}
+#endif
+
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {

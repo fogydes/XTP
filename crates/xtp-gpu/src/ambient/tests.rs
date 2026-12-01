@@ -1098,3 +1098,124 @@ fn specular_settings_and_sky_cap() {
     // R11_FLOAT value of 1.0 has exponent 15 and mantissa 0.
     assert_eq!(out.word(16, 16, 0) & 0x7ff, 15 << 6);
 }
+
+#[test]
+fn specular_bound_is_asked_for_exactly() {
+    assert!(!settings_with(&[]).specular_bound);
+    for text in ["", "0", "on", "true"] {
+        assert!(
+            !settings_with(&[("XTP_AMBIENT_SPECULAR_BOUND", text)]).specular_bound,
+            "{text}"
+        );
+    }
+    assert!(settings_with(&[("XTP_AMBIENT_SPECULAR_BOUND", "1")]).specular_bound);
+}
+
+#[test]
+fn without_depth_records_nothing_without_the_share_or_the_pass() {
+    let Some(gpu) = testgpu::device("ambient boundless settings") else {
+        return;
+    };
+    let scene = Scene::new(&gpu.device);
+    let list = gpu.new_list().unwrap();
+    scene.prepare(&list);
+    scene.clear_radiance(&list, 2.0, &[]);
+    let boundless = Boundless {
+        image: Texture {
+            handle: scene.gpu_at(SPECULAR),
+            resource: scene.specular.clone(),
+        },
+        width: WIDTH,
+        height: HEIGHT,
+    };
+    // Without the share, the stand-in records nothing.
+    assert!(
+        !Passes::make(&gpu.device, settings_with(&[]))
+            .unwrap()
+            .record_boundless(&list, settings_with(&[]), &boundless)
+    );
+    // With the share but without the bound asked for, the pass is not built.
+    let share = settings_with(&[("XTP_AMBIENT_SPECULAR", "0.8")]);
+    assert!(
+        !Passes::make(&gpu.device, share)
+            .unwrap()
+            .record_boundless(&list, share, &boundless)
+    );
+    list.close();
+    gpu.execute(&[&list]);
+    gpu.drain();
+}
+
+#[test]
+fn without_depth_puts_the_light_around_in_the_rays_image() {
+    let Some(gpu) = testgpu::device("ambient boundless light") else {
+        return;
+    };
+    let settings = settings_with(&[
+        ("XTP_AMBIENT", "0.8"),
+        ("XTP_AMBIENT_SPECULAR", "0.8"),
+        ("XTP_AMBIENT_SPECULAR_BOUND", "1"),
+    ]);
+    let passes = Passes::make(&gpu.device, settings).unwrap();
+    let scene = Scene::new(&gpu.device);
+    let list = gpu.new_list().unwrap();
+    scene.prepare(&list);
+    // One estimate keeps the frame's light: a uniform radiance of 2.0. The
+    // statics are reset so the test does not depend on the order of the
+    // others (the whole suite runs one test at a time).
+    KEPT.store(false, std::sync::atomic::Ordering::Relaxed);
+    GATHERED.store(false, std::sync::atomic::Ordering::Relaxed);
+    scene.clear_radiance(&list, 2.0, &[]);
+    assert!(passes.record(&list, settings, &scene.bound(Role::Radiance)));
+    // The estimate the resolve would give of the same cells, to compare the
+    // stand-in with (the slow mean after one record is the raise's business,
+    // not this test's arithmetic).
+    scene.clear_light(&list, 0);
+    assert!(passes.record(&list, settings, &scene.bound(Role::Resolve)));
+    let estimate = Readback::copy(&gpu, &list, &scene.light);
+    // The stand-in runs before any point was gathered, as on the first
+    // frames of a run.
+    GATHERED.store(false, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: the heap is bound and the specular reflection texture is a live UAV.
+    unsafe {
+        list.list.ResourceBarrier(&[uav_barrier()]);
+        list.list.ClearUnorderedAccessViewFloat(
+            scene.gpu_at(SPECULAR),
+            scene.cpu_at(&scene.cpu, SPECULAR),
+            &scene.specular,
+            &[0.0; 4],
+            &[],
+        );
+    }
+    let boundless = Boundless {
+        image: Texture {
+            handle: scene.gpu_at(SPECULAR),
+            resource: scene.specular.clone(),
+        },
+        // The scene's rays' image is half the light's size on each axis.
+        width: WIDTH / 2,
+        height: HEIGHT / 2,
+    };
+    assert!(passes.record_boundless(&list, settings, &boundless));
+    let out = Readback::copy(&gpu, &list, &scene.specular);
+    list.close();
+    gpu.execute(&[&list]);
+    gpu.drain();
+
+    // The same share of the same slow mean, in the rays' image. The rays'
+    // image is R11G11B10: its red channel is a 6-bit mantissa with an
+    // implicit leading one, exponent bias 15.
+    let r11 = |bits: u32| {
+        let field = bits & 0x7FF;
+        ((64 + (field & 63)) as f32 / 64.0) * 2f32.powi((field >> 6) as i32 - 15)
+    };
+    for (x, y) in [(0, 0), (32, 18), (63, 35)] {
+        let want = gray(estimate.word(x, y, 0));
+        assert!(want > 0.0, "{x},{y}: no estimate to compare with");
+        let got = r11(out.word(x, y, 0));
+        assert!(
+            (got - want).abs() < 0.05,
+            "{x},{y}: {got}, want the estimate {want}"
+        );
+    }
+}

@@ -95,6 +95,7 @@ struct Settings {
     floor: f32,
     min_light: f32,
     specular: Option<(f32, f32)>,
+    specular_bound: bool,
     neutral: Option<f32>,
     once: bool,
     chroma_scrub: bool,
@@ -113,6 +114,9 @@ impl Settings {
     /// XTP_AMBIENT_ONCE=1 makes the estimate one bounce of the title's own
     /// light, not of the stand-in's too. XTP_AMBIENT_CHROMA_SCRUB=1 drops
     /// acid-green and electric-cyan probe garbage as well.
+    /// XTP_AMBIENT_SPECULAR_BOUND=1 follows reflection-miss dispatches whose
+    /// tables hold no picture depth: the light around is put in the rays'
+    /// image without a reflected direction.
     fn read(get: impl Fn(&str) -> Option<String>) -> Self {
         let number = |name| get(name).as_deref().and_then(positive).unwrap_or_default();
         let asked = |name| get(name).as_deref() == Some("1");
@@ -132,6 +136,7 @@ impl Settings {
                 let sky = parts.next().and_then(positive).unwrap_or_default().min(1.0);
                 Some((share, sky))
             }),
+            specular_bound: asked("XTP_AMBIENT_SPECULAR_BOUND"),
             neutral: get("XTP_PROBE_NEUTRAL").as_deref().and_then(parse_neutral),
             once: asked("XTP_AMBIENT_ONCE"),
             chroma_scrub: asked("XTP_AMBIENT_CHROMA_SCRUB"),
@@ -324,6 +329,42 @@ pub(crate) fn neutral_target(image: &Texture, width: u64, height: u32) -> Option
     })
 }
 
+/// The rays' image of a reflection-miss dispatch whose tables hold no
+/// picture depth (`XTP_AMBIENT_SPECULAR_BOUND=1`): the light around is put
+/// there without a reflected direction.
+pub(crate) struct Boundless {
+    pub(crate) image: Texture,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+/// A boundless reflection stand-in, when asked for and the reflection
+/// stand-in is on. The image must be the validated 2D R11G11B10 miss image.
+pub(crate) fn boundless_target(image: &Texture, width: u64, height: u32) -> Option<Boundless> {
+    let config = CONFIGURATION.get()?;
+    if config.settings.specular.is_none() || !config.settings.specular_bound {
+        return None;
+    }
+    let width = u32::try_from(width).ok()?;
+    (width > 0 && height > 0).then(|| Boundless {
+        image: Texture {
+            handle: image.handle,
+            resource: image.resource.clone(),
+        },
+        width,
+        height,
+    })
+}
+
+/// Whether a frame's light has been kept: the estimate has something to
+/// begin with. Set when a radiance pass records.
+static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether points have been gathered once: what the boundless reflection
+/// stand-in may read of them. Set when a resolve or a reflection estimate
+/// records.
+static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 const SOURCE: &str = include_str!("ambient.hlsl");
 // The cells: their radiance, the slow mean, where they are, the slow
 // luminance in linear and log space, then the 25 shares of a cell the keep
@@ -339,6 +380,9 @@ struct Passes {
     raise: ID3D12PipelineState,
     air: Option<ID3D12PipelineState>,
     reflect: Option<ID3D12PipelineState>,
+    /// The stand-in for reflections whose tables hold no depth. `None`: not
+    /// asked for, or it did not compile (the others stand all the same).
+    bound: Option<ID3D12PipelineState>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -486,6 +530,14 @@ impl Passes {
         let reflect = (r11 && settings.runs(Role::Specular))
             .then(|| make("REFLECT", s!("reflect_light")))
             .transpose()?;
+        let bound = (r11 && settings.specular_bound)
+            .then(|| make("BOUND", s!("bound_light")))
+            .transpose()
+            .inspect_err(|error| {
+                tracing::warn!(%error, "no stand-in for reflections without the scene's depth");
+            })
+            .ok()
+            .flatten();
         Ok(Self {
             root,
             keep,
@@ -494,6 +546,7 @@ impl Passes {
             raise,
             air,
             reflect,
+            bound,
             cells: scratch(device, CELL_BYTES)?,
             points: scratch(device, POINT_BYTES)?,
         })
@@ -576,25 +629,7 @@ impl Passes {
         };
         // The near plane and tangent of the vertical half-FOV approximate
         // the projection for converting reverse Z to view-space distances.
-        let constants = [
-            level.to_bits(),
-            constant.to_bits(),
-            1.0f32.to_bits(),
-            0.6f32.to_bits(),
-            0.1f32.to_bits(),
-            0.45f32.to_bits(),
-            width,
-            height,
-            0.04f32.to_bits(),
-            4.0f32.to_bits(),
-            settings.air.to_bits(),
-            settings.lamps.to_bits(),
-            settings.cut.to_bits(),
-            settings.floor.to_bits(),
-            settings.min_light.to_bits(),
-            (if settings.once { 1.0f32 } else { 0.0 }).to_bits(),
-            u32::from(settings.chroma_scrub),
-        ];
+        let constants = Self::constants(settings, level, constant, width, height, 1.0);
         list.keep(&bound.image.resource);
         if let Some(depth) = &bound.depth {
             list.keep(&depth.resource);
@@ -645,6 +680,103 @@ impl Passes {
                 barrier(*after);
             }
         }
+        match bound.role {
+            Role::Radiance => KEPT.store(true, std::sync::atomic::Ordering::Relaxed),
+            Role::Resolve | Role::Specular => {
+                GATHERED.store(true, std::sync::atomic::Ordering::Relaxed)
+            }
+            Role::Air => {}
+        }
+        true
+    }
+
+    /// The root constants (the `Set` cbuffer of the shader): `level` scales
+    /// the estimate, `constant` fixes it, `strength` carries whether points
+    /// were gathered for the boundless reflection stand-in.
+    fn constants(
+        settings: Settings,
+        level: f32,
+        constant: f32,
+        width: u32,
+        height: u32,
+        gathered: f32,
+    ) -> [u32; 17] {
+        [
+            level.to_bits(),
+            constant.to_bits(),
+            gathered.to_bits(),
+            0.6f32.to_bits(),
+            0.1f32.to_bits(),
+            0.45f32.to_bits(),
+            width,
+            height,
+            0.04f32.to_bits(),
+            4.0f32.to_bits(),
+            settings.air.to_bits(),
+            settings.lamps.to_bits(),
+            settings.cut.to_bits(),
+            settings.floor.to_bits(),
+            settings.min_light.to_bits(),
+            (if settings.once { 1.0f32 } else { 0.0 }).to_bits(),
+            u32::from(settings.chroma_scrub),
+        ]
+    }
+
+    /// Records the boundless reflection stand-in (`without_depth`): the
+    /// light around, in the rays' image, without a reflected direction.
+    /// False records nothing: not asked for, no frame's light kept, or the
+    /// pass did not build.
+    fn record_boundless(&self, list: &HostList, settings: Settings, boundless: &Boundless) -> bool {
+        let Some((share, sky)) = settings.specular else {
+            return false;
+        };
+        if !KEPT.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let Some(pass) = &self.bound else {
+            return false;
+        };
+        let gathered = if GATHERED.load(std::sync::atomic::Ordering::Relaxed) {
+            1.0f32
+        } else {
+            0.0
+        };
+        let constants = Self::constants(
+            settings,
+            share,
+            sky,
+            boundless.width,
+            boundless.height,
+            gathered,
+        );
+        list.keep(&boundless.image.resource);
+        let l = &list.list;
+        // SAFETY: an open list with the title's heap bound; the title's miss
+        // program has just written this image through the view, so its
+        // texture is in the state the view needs; the resource is kept for
+        // the submission. The pass reads no depth: the image's own view
+        // stands at the depth table, as nothing reads it.
+        unsafe {
+            l.ResourceBarrier(&[uav_barrier_for(&boundless.image.resource)]);
+            l.SetComputeRootSignature(&self.root);
+            l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+            l.SetComputeRootDescriptorTable(1, boundless.image.handle);
+            l.SetComputeRootDescriptorTable(2, boundless.image.handle);
+            l.SetComputeRootUnorderedAccessView(3, self.cells.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(4, self.points.GetGPUVirtualAddress());
+            l.SetPipelineState(pass);
+            l.Dispatch(boundless.width.div_ceil(8), boundless.height.div_ceil(8), 1);
+            l.ResourceBarrier(&[uav_barrier_for(&boundless.image.resource)]);
+        }
+        static SAID: OnceLock<()> = OnceLock::new();
+        SAID.get_or_init(|| {
+            tracing::info!(
+                size = ?[boundless.width, boundless.height],
+                share,
+                sky,
+                "a stand-in for reflections without the scene's depth (XTP_AMBIENT_SPECULAR_BOUND)"
+            );
+        });
         true
     }
 }
@@ -745,20 +877,25 @@ pub(crate) fn neutral_after(list: &HostList, neutral: &Neutral) -> bool {
 
 /// Records after a successful title dispatch. True means the caller must
 /// rebind the title's compute root signature and pipeline.
+/// The passes, made once with the configuration's settings.
+fn passes(settings: Settings) -> Option<&'static Passes> {
+    static PASSES: OnceLock<Option<Passes>> = OnceLock::new();
+    PASSES
+        .get_or_init(|| {
+            Passes::make(&host()?.device, settings)
+                .inspect_err(|error| tracing::warn!(%error, "ambient passes unavailable"))
+                .ok()
+        })
+        .as_ref()
+}
+
 pub(crate) fn after(list: &HostList, bound: &Bound) -> bool {
     let Some(config) = CONFIGURATION.get() else {
         return false;
     };
-    let ran = config.settings.record(list, bound, || {
-        static PASSES: OnceLock<Option<Passes>> = OnceLock::new();
-        PASSES
-            .get_or_init(|| {
-                Passes::make(&host()?.device, config.settings)
-                    .inspect_err(|error| tracing::warn!(%error, "ambient passes unavailable"))
-                    .ok()
-            })
-            .as_ref()
-    });
+    let ran = config
+        .settings
+        .record(list, bound, || passes(config.settings));
     if ran {
         use std::sync::atomic::{AtomicU8, Ordering};
         static LOGGED: AtomicU8 = AtomicU8::new(0);
@@ -768,6 +905,27 @@ pub(crate) fn after(list: &HostList, bound: &Bound) -> bool {
         }
     }
     ran
+}
+
+/// After a reflection-miss dispatch whose tables hold the rays' image and no
+/// depth of the picture (`without_depth`'s plan came from the refused views
+/// of [`boundless_target`]). No point and no normal can be had, so no
+/// reflected direction: every texel takes the light the points gathered
+/// around the surface seen there, and the room's slow mean before any were
+/// gathered. The title's screen-space resolve that comes next still writes
+/// what it found over it, as after [`after`]. False records nothing: not
+/// asked for, no frame's light kept, or the pass did not build.
+pub(crate) fn without_depth(list: &HostList, boundless: &Boundless) -> bool {
+    let Some(config) = CONFIGURATION.get() else {
+        return false;
+    };
+    if config.settings.specular.is_none() || !config.settings.specular_bound {
+        return false;
+    }
+    let Some(passes) = passes(config.settings) else {
+        return false;
+    };
+    passes.record_boundless(list, config.settings, boundless)
 }
 
 #[cfg(test)]
