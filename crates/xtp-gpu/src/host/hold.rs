@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{LazyLock, OnceLock};
 
 use windows_sys::Win32::System::Memory::{
-    GetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE,
-    QUOTA_LIMITS_HARDWS_MIN_ENABLE, SetProcessWorkingSetSizeEx,
+    GetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MAX_ENABLE,
+    QUOTA_LIMITS_HARDWS_MIN_DISABLE, QUOTA_LIMITS_HARDWS_MIN_ENABLE, SetProcessWorkingSetSizeEx,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -35,8 +35,9 @@ static HOLD: LazyLock<xtp_core::ab::Switch<bool>> =
 /// The floor last set: 0 none yet, 1 off, 2 on.
 static NOW: AtomicU8 = AtomicU8::new(0);
 
-/// The process's limits before the first floor: minimum and maximum.
-static BEFORE: OnceLock<(usize, usize)> = OnceLock::new();
+/// The process's limits before the first floor: minimum, maximum and
+/// their hard or soft flags.
+static BEFORE: OnceLock<(usize, usize, u32)> = OnceLock::new();
 
 fn min_bytes() -> usize {
     std::env::var("XTP_WORKING_SET_MIN_MB")
@@ -82,10 +83,7 @@ fn limits() -> (usize, usize, u32) {
 
 /// Sets a hard floor of `min` bytes (`on`), or the limits from before it.
 fn set(on: bool, min: usize) -> Result<(), String> {
-    let (old_min, old_max) = *BEFORE.get_or_init(|| {
-        let (min, max, _) = limits();
-        (min, max)
-    });
+    let (old_min, old_max, old_flags) = *BEFORE.get_or_init(limits);
     let (min, max, flags) = if on {
         if let Err(e) = privilege() {
             return Err(format!("SeIncreaseWorkingSetPrivilege: {e}"));
@@ -97,17 +95,31 @@ fn set(on: bool, min: usize) -> Result<(), String> {
             QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
         )
     } else {
-        (
-            old_min,
-            old_max,
-            QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
-        )
+        (old_min, old_max, restored(old_flags))
     };
     // SAFETY: our own process; limits the host checks.
     if unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), min, max, flags) } == 0 {
         return Err(std::io::Error::last_os_error().to_string());
     }
     Ok(())
+}
+
+/// The flags that give back `before`'s hard or soft minimum and maximum
+/// (soft where `before` says neither, as Windows starts a process).
+fn restored(before: u32) -> u32 {
+    let min = before & (QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE);
+    let max = before & (QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+    let min = if min == 0 {
+        QUOTA_LIMITS_HARDWS_MIN_DISABLE
+    } else {
+        min
+    };
+    let max = if max == 0 {
+        QUOTA_LIMITS_HARDWS_MAX_DISABLE
+    } else {
+        max
+    };
+    min | max
 }
 
 /// Enables the privilege a working set floor needs: users have it, off.
@@ -167,6 +179,23 @@ fn privilege() -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Taking the floor away gives back the hard or soft limits from
+    /// before, not soft ones whatever they were.
+    #[test]
+    fn the_limits_from_before_come_back_with_their_flags() {
+        let hard_max = QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE;
+        assert_eq!(restored(hard_max), hard_max);
+        assert_eq!(
+            restored(0),
+            QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE
+        );
+        let hard_min = QUOTA_LIMITS_HARDWS_MIN_ENABLE;
+        assert_eq!(
+            restored(hard_min),
+            QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE
+        );
+    }
+
     #[test]
     fn a_floor_is_set_hard_and_taken_away() {
         let (_, _, flags_before) = limits();
@@ -177,7 +206,13 @@ mod tests {
         assert_ne!(flags & QUOTA_LIMITS_HARDWS_MIN_ENABLE, 0, "{flags:#x}");
         set(false, 64 << 20).expect("the limits from before");
         let (min, max, flags) = limits();
-        assert_eq!((min, max), *BEFORE.get().unwrap());
+        let (old_min, old_max, old_flags) = *BEFORE.get().unwrap();
+        assert_eq!((min, max), (old_min, old_max));
+        assert_eq!(
+            restored(flags),
+            restored(old_flags),
+            "{flags:#x} {old_flags:#x}"
+        );
         assert_eq!(flags & QUOTA_LIMITS_HARDWS_MIN_ENABLE, 0, "{flags:#x}");
         assert_eq!(
             flags_before & QUOTA_LIMITS_HARDWS_MIN_ENABLE,
