@@ -1993,6 +1993,9 @@ struct PlacedView {
     resource: Option<usize>,
     changes: u64,
     len: u64,
+    /// Monotonic millisecond timestamp ([`crate::host::now_ms`]) when this
+    /// placed view was created or last returned by a lookup.
+    last_used_ms: u64,
     /// Nonzero while a thread is making a copy outside the map lock.
     building: u64,
 }
@@ -2094,19 +2097,32 @@ fn trim_due(now: u64, next: u64) -> bool {
     now >= next
 }
 
+/// Idle lifetime (in milliseconds) after which a read-only placed texture view
+/// not looked up recently is dropped under host memory pressure.
+/// Configurable with `XTP_PLACED_VIEW_IDLE_SECS` (`0` disables idle eviction;
+/// default `30` seconds).
+#[cfg(windows)]
+fn placed_view_idle_ms() -> u64 {
+    static IDLE_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *IDLE_MS.get_or_init(|| {
+        std::env::var("XTP_PLACED_VIEW_IDLE_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(30)
+            .saturating_mul(1000)
+    })
+}
+
 /// Under host memory pressure ([`crate::host::pressure::pressured`]), drops
 /// placed views whose host copy no longer shows the GPU-written texture
-/// their address holds now: the next lookup there replaces them anyway
-/// ([`texture_lookup_with`]), so dropping them early only moves the release
-/// of their memory from the title's next draw to now (a caller's handle
-/// stays alive [`GRACE`], as for a replaced view). A view of memory the
-/// title rewrote in place keeps showing what the GPU drew (the console's
-/// semantics), and one whose copy is still current at its address stays. At
+/// their address holds now, as well as read-only placed views not looked up
+/// for [`placed_view_idle_ms`]. A caller's handle stays alive [`GRACE`], and
+/// a view of a live GPU-written alias (`r.shared`) is kept unless stale. At
 /// most one trim every [`TRIM_MS`]. Returns how many were dropped.
 #[cfg(windows)]
 pub(crate) fn trim_placed_views() -> usize {
     use std::sync::atomic::Ordering::Relaxed;
-    if !crate::host::pressure::pressured() {
+    if !crate::host::pressure::pressured() && !crate::host::pressure::ram_short() {
         return 0;
     }
     static NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2119,36 +2135,52 @@ pub(crate) fn trim_placed_views() -> usize {
     {
         return 0;
     }
-    trim_stale_placed_views(alias::changes())
+    trim_placed_views_at(alias::changes(), now, placed_view_idle_ms())
 }
 
-/// The trim [`trim_placed_views`] throttles: the placed views the live
-/// GPU-written texture at their address no longer matches, the same
-/// staleness [`texture_lookup_with`] judges, and none of them still being
-/// made. Returns how many were dropped.
-#[cfg(windows)]
+/// The stale-only trim kept for tests that check alias staleness alone.
+#[cfg(all(test, windows))]
 fn trim_stale_placed_views(changes: u64) -> usize {
+    trim_placed_views_at(changes, crate::host::now_ms(), 0)
+}
+
+/// The trim [`trim_placed_views`] throttles: drops placed views whose live
+/// GPU-written alias no longer matches, plus (when `idle_ms > 0`) read-only
+/// placed views (`!r.shared`) not looked up for at least `idle_ms`.
+/// Returns how many were dropped.
+#[cfg(windows)]
+fn trim_placed_views_at(changes: u64, now_ms: u64, idle_ms: u64) -> usize {
     use std::sync::atomic::Ordering::Relaxed;
-    let (gone, bytes) = {
+    let (gone, stale_n, idle_n, bytes) = {
         let mut map = placed_textures();
-        let stale: Vec<_> = map
+        let mut stale_n = 0usize;
+        let mut idle_n = 0usize;
+        let victims: Vec<_> = map
             .iter()
-            .filter(|(_, view)| {
-                view.building == 0
-                    && view.changes != changes
-                    && view.resource.is_some_and(|made| {
-                        // SAFETY: the map keeps the resource alive.
-                        let r = resource(made as This);
-                        !alias::current(r.data() as u64, &r.desc).is_some_and(|now| {
-                            r.host.as_ref().is_some_and(|c| Arc::ptr_eq(c, &now))
-                        })
-                    })
+            .filter_map(|(k, view)| {
+                if view.building != 0 {
+                    return None;
+                }
+                let made = view.resource?;
+                // SAFETY: the map keeps the resource alive.
+                let r = resource(made as This);
+                let stale = view.changes != changes
+                    && alias::current(r.data() as u64, &r.desc)
+                        .is_some_and(|now| !r.host.as_ref().is_some_and(|c| Arc::ptr_eq(c, &now)));
+                if stale {
+                    stale_n += 1;
+                    return Some(*k);
+                }
+                if idle_ms > 0 && !r.shared && now_ms.saturating_sub(view.last_used_ms) >= idle_ms {
+                    idle_n += 1;
+                    return Some(*k);
+                }
+                None
             })
-            .map(|(k, _)| *k)
             .collect();
-        let mut gone = Vec::new();
+        let mut gone = Vec::with_capacity(victims.len());
         let mut bytes = 0u64;
-        for key in stale {
+        for key in victims {
             if let Some(view) = map.remove(&key)
                 && let Some(made) = view.resource
             {
@@ -2156,15 +2188,17 @@ fn trim_stale_placed_views(changes: u64) -> usize {
                 gone.push(made);
             }
         }
-        (gone, bytes)
+        (gone, stale_n, idle_n, bytes)
     };
     let n = gone.len();
     if n > 0 {
         TRIMMED_VIEWS.fetch_add(n as u64, Relaxed);
         tracing::info!(
             textures = n,
+            stale = stale_n,
+            idle = idle_n,
             mib = bytes >> 20,
-            "placed views past their address's copy dropped under host memory pressure"
+            "placed views dropped under host memory pressure"
         );
         release_later(gone);
     }
@@ -2348,6 +2382,7 @@ fn texture_lookup_with(
                     });
                 if !stale {
                     view.changes = changes;
+                    view.last_used_ms = crate::host::now_ms();
                     return found(usable(made));
                 }
             }
@@ -2361,6 +2396,7 @@ fn texture_lookup_with(
             resource: None,
             changes,
             len,
+            last_used_ms: crate::host::now_ms(),
             building: 0,
         });
         view.building = ticket;
@@ -3672,6 +3708,7 @@ pub(crate) mod tests_support {
                 resource: None,
                 changes: alias::changes(),
                 len: 1,
+                last_used_ms: crate::host::now_ms(),
                 building: u64::MAX,
             },
         );
@@ -5544,5 +5581,42 @@ mod tests {
         release_views_at(address);
         assert_eq!(slot::<Release>(other, 0x10)(other), 0);
         assert_eq!(slot::<Release>(target, 0x10)(target), 0);
+    }
+
+    /// Under host memory pressure, idle read-only placed views not looked up
+    /// for `idle_ms` are dropped, while recently looked-up ones stay.
+    #[cfg(windows)]
+    #[test]
+    fn a_trim_drops_idle_read_only_placed_views_and_keeps_recent_ones() {
+        let test =
+            "resource::tests::a_trim_drops_idle_read_only_placed_views_and_keeps_recent_ones";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let mut held = Vec::new();
+        let mem_old = fresh_memory(&mut held);
+        let mem_new = fresh_memory(&mut held);
+        let addr_old = mem_old.address();
+        let addr_new = mem_new.address();
+        let plain = texture(16, 16, 28, 1);
+        let view = words(&plain, [0, 0]);
+        let _old = resident_view(addr_old, &view);
+        let _new = resident_view(addr_new, &view);
+        let now = crate::host::now_ms().saturating_add(60_000);
+        {
+            let mut map = placed_textures();
+            map.get_mut(&(addr_old, view)).unwrap().last_used_ms = now.saturating_sub(45_000);
+            map.get_mut(&(addr_new, view)).unwrap().last_used_ms = now.saturating_sub(5_000);
+        }
+        assert!(
+            trim_placed_views_at(alias::changes(), now, 30_000) >= 1,
+            "the idle read-only view went"
+        );
+        assert!(!placed_textures().contains_key(&(addr_old, view)));
+        assert!(placed_textures().contains_key(&(addr_new, view)));
+        memory_remapped(addr_old as usize, KIB_64 as usize);
+        memory_remapped(addr_new as usize, KIB_64 as usize);
+        release_views_at(addr_old);
+        release_views_at(addr_new);
     }
 }
