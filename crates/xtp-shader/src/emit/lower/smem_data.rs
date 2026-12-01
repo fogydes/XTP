@@ -140,14 +140,16 @@ impl Lower<'_> {
 /// Whether `inst` reads `reg` as a descriptor: the resource of an
 /// `s_buffer_*` instruction, a buffer or image access, or an image's
 /// sampler.
-fn descriptor_operand(inst: &Inst, reg: Reg) -> bool {
+pub(super) fn descriptor_operand(inst: &Inst, reg: Reg) -> bool {
     let within = |o: &Operand| match (*o, reg) {
         (Operand::Scalar { code, dwords }, Reg::S(r)) => (code..code + dwords).contains(&r),
         _ => false,
     };
     match &inst.fields {
-        Fields::Smem { base, .. } => inst.name().starts_with("s_buffer_") && within(base),
-        Fields::Buffer { rsrc, .. } => within(rsrc),
+        Fields::Smem { base, soffset, .. } => {
+            inst.name().starts_with("s_buffer_") && within(base) && !within(soffset)
+        }
+        Fields::Buffer { rsrc, soffset, .. } => within(rsrc) && !within(soffset),
         Fields::Image { rsrc, sampler, .. } => within(rsrc) || sampler.as_ref().is_some_and(within),
         _ => false,
     }

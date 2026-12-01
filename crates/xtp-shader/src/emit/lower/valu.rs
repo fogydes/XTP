@@ -437,7 +437,8 @@ impl<'a> Lower<'a> {
                     // `v_movrels_b32` that may read it has M0 proven below
                     // it (`unused_element`, `Spans`).
                     Err(why)
-                        if why == super::smem::DESCRIPTOR_WORD && self.unused_element(inst) =>
+                        if matches!(why, super::smem::DESCRIPTOR_WORD | super::smem::CBV_DATA)
+                            && self.unused_element(inst) =>
                     {
                         self.s.m.i32(0)
                     }
@@ -700,21 +701,11 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_cndmask_b32" => {
-                let mask = match v.src.get(2) {
-                    Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
-                    _ => None,
-                };
                 // A selector that derives from neither EXEC nor a compare
                 // (a constant, a number built from scalars) is a mask held as
                 // a number. The in-half form cannot test the high word, so
                 // defer the select there and retry only if its result is used.
-                let numeric_mask = self.console_lanes && (!self.split || self.console_cf);
-                let m = mask
-                    .and_then(|m| {
-                        let others = numeric_mask.then(|| self.x.st.others.get(&m));
-                        self.x.st.masks.get(&m).or(others.flatten()).copied()
-                    })
-                    .ok_or(UNTRACKED_SELECT)?;
+                let m = self.lane_operand_bits(inst).ok_or(UNTRACKED_SELECT)?;
                 let cond = self.boolean(m, c)?;
                 if v.abs != 0 || v.neg != 0 {
                     let (a, bb) = (f(self, 0)?, f(self, 1)?);
@@ -733,13 +724,7 @@ impl<'a> Lower<'a> {
                     std::mem::swap(&mut a, &mut bb);
                 }
                 let cin = if name.ends_with("_ci_u32") {
-                    let m = match v.src.get(2) {
-                        Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
-                        _ => None,
-                    };
-                    let m = m
-                        .and_then(|m| self.x.st.masks.get(&m).copied())
-                        .ok_or("a carry-in from an untracked mask")?;
+                    let m = self.lane_operand_bits(inst).ok_or(UNTRACKED_SELECT)?;
                     Some(self.boolean(m, c)?)
                 } else {
                     None
@@ -1247,7 +1232,7 @@ impl<'a> Lower<'a> {
     // where its lowering does (`guard`, `keeps_old`); the copy is checked
     // where it fails, not for every copy of the program; M0 is bounded at
     // each indexed read instead of assumed never to name the element.
-    fn unused_element(&self, inst: &Inst) -> bool {
+    pub(super) fn unused_element(&self, inst: &Inst) -> bool {
         let p = self.x.p;
         let Fields::Valu(f) = &inst.fields else {
             return false;
@@ -1394,7 +1379,7 @@ impl<'a> Lower<'a> {
 /// Whether a VALU instruction named `name` computes its result with the old
 /// value of the VGPR it writes, beyond keeping it where it does not write
 /// (an accumulator, a lane write, an interpolation's second step).
-fn computes_with_old(name: &str) -> bool {
+pub(super) fn computes_with_old(name: &str) -> bool {
     name.contains("mac")
         || name.starts_with("v_dot")
         || name.contains("qsad")

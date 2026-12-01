@@ -3,7 +3,7 @@
 //! the boolean tracker loses, kept as numbers) and M2 (masks holding
 //! lanes elsewhere) start here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{Lower, Val, Why};
 use crate::emit::bitcode::{Attr, Bin, V, pred};
@@ -28,8 +28,10 @@ pub(super) enum MaskData {
     /// operations the console compiler expands). Lane numbers stay host
     /// lanes throughout (`v_mbcnt`, `v_readlane` at a computed lane).
     Host,
-    /// Mesh programs: their lanes and waves (LDS per console wave) are the
-    /// console's but no host wave size can be declared.
+    /// Mesh programs reconstruct a ballot in group-shared memory using
+    /// the console's thread numbering, where all threads can participate.
+    Mesh,
+    /// Other stages with no numeric mask representation.
     None,
 }
 
@@ -157,7 +159,7 @@ impl HelperBits {
                 }
                 for inst in &block.insts {
                     let e = h.kind(inst.read(Reg::S(EXEC)).or(exec));
-                    let (dst, new_exec) = h.step(inst, e, p.wave64);
+                    let (dst, new_exec, scc_kind) = h.step(inst, e, p.wave64);
                     let mut set = |code: u8, k: Helpers| {
                         for r in [code, code + 1] {
                             if let Some(v) = inst.write(Reg::S(r)) {
@@ -171,6 +173,10 @@ impl HelperBits {
                     }
                     if inst.write(Reg::S(EXEC)).is_some() {
                         set(EXEC, new_exec.unwrap_or(Other));
+                    }
+                    if let (Some(scc), Some(k)) = (inst.write(Reg::Scc), scc_kind) {
+                        changed |= h.rise(scc, k);
+                        changed |= h.rise_exec(scc, e);
                     }
                     if let Some(w) = inst.write(Reg::S(EXEC)) {
                         exec = Some(w);
@@ -190,36 +196,61 @@ impl HelperBits {
     }
 
     /// The helper bits a mask instruction `inst` writes, run with EXEC's
-    /// helper bits `e`: its destination's (its SGPR, the bits), and the new
-    /// EXEC's.
+    /// helper bits `e`: its destination's (its SGPR, the bits), the new
+    /// EXEC's, and the SCC's (for mask ops and mask compares).
     fn step(
         &self,
         inst: &Inst,
         e: Helpers,
         wave64: bool,
-    ) -> (Option<(u8, Helpers)>, Option<Helpers>) {
+    ) -> (Option<(u8, Helpers)>, Option<Helpers>, Option<Helpers>) {
         use Helpers::{In, Other};
         match &inst.fields {
             Fields::Sop { dst, src, .. } => {
+                let operand = |n: usize| match src.get(n) {
+                    Some(&Operand::Scalar { code, dwords }) if code != NULL => {
+                        let lo = self.kind(inst.read(Reg::S(code)));
+                        if dwords == 2 {
+                            Helpers::join(Some(lo), self.kind(inst.read(Reg::S(code + 1))))
+                        } else {
+                            lo
+                        }
+                    }
+                    // All lanes, none, or a quad-periodic constant: helper lanes
+                    // hold their per-lane bit, identical to covered lanes.
+                    Some(Operand::Const(128 | 193)) => In,
+                    Some(Operand::Literal(k))
+                        if quad_periodic_nibble(u64::from(*k), false).is_some() =>
+                    {
+                        In
+                    }
+                    _ => Other,
+                };
+                let cmp_width = if wave64 { "_u64" } else { "_u32" };
+                if let Some(cmp) = inst
+                    .name()
+                    .strip_prefix("s_cmp_")
+                    .and_then(|n| n.strip_suffix(cmp_width))
+                    && matches!(cmp, "eq" | "lg")
+                {
+                    return (None, None, Helpers::combine("xor", operand(0), operand(1)));
+                }
+                let dst = match dst {
+                    Some(Operand::Scalar { code, .. }) if *code != NULL => Some(*code),
+                    _ => None,
+                };
+                // A 64-bit quad-periodic constant mask built from two 32-bit
+                // moves keeps helper bits on each dword.
+                if wave64 && inst.name() == "s_mov_b32" {
+                    return (dst.map(|d| (d, operand(0))), None, None);
+                }
                 let width = if wave64 { "_b64" } else { "_b32" };
                 let Some(op) = inst
                     .name()
                     .strip_prefix("s_")
                     .and_then(|n| n.strip_suffix(width))
                 else {
-                    return (None, None);
-                };
-                let operand = |n: usize| match src.get(n) {
-                    Some(&Operand::Scalar { code, .. }) if code != NULL => {
-                        self.kind(inst.read(Reg::S(code)))
-                    }
-                    // All lanes or none: the same in helper lanes.
-                    Some(Operand::Const(128 | 193)) | Some(Operand::Literal(0 | u32::MAX)) => In,
-                    _ => Other,
-                };
-                let dst = match dst {
-                    Some(Operand::Scalar { code, .. }) if *code != NULL => Some(*code),
-                    _ => None,
+                    return (None, None, None);
                 };
                 let saved = op
                     .strip_suffix("_saveexec")
@@ -228,36 +259,36 @@ impl HelperBits {
                 if let Some((saveexec, f)) = saved {
                     let new = Helpers::combine(f, operand(0), e).unwrap_or(Other);
                     let saved = if saveexec { e } else { new };
-                    return (dst.map(|d| (d, saved)), Some(new));
+                    return (dst.map(|d| (d, saved)), Some(new), Some(new));
                 }
-                let r = match op {
-                    "mov" => operand(0),
-                    "not" if operand(0) == In => In,
-                    "not" => Other,
+                let (r, scc) = match op {
+                    "mov" => (operand(0), None),
+                    "not" if operand(0) == In => (In, Some(In)),
+                    "not" => (Other, Some(Other)),
                     // Some lane of the quad: helper lanes join their quad.
-                    "wqm" => In,
-                    "cselect" => Helpers::join(Some(operand(0)), operand(1)),
+                    "wqm" => (In, Some(In)),
+                    "cselect" => (Helpers::join(Some(operand(0)), operand(1)), None),
                     _ => match Helpers::combine(op, operand(0), operand(1)) {
-                        Some(r) => r,
-                        None => return (None, None),
+                        Some(r) => (r, Some(r)),
+                        None => return (None, None, None),
                     },
                 };
-                (dst.map(|d| (d, r)), Some(r))
+                (dst.map(|d| (d, r)), Some(r), scc)
             }
             Fields::Valu(v) => {
                 // A compare's (or carry's) bits: the lanes of EXEC here.
                 let name = inst.name();
                 if name.starts_with("v_cmpx") {
-                    return (None, Some(e));
+                    return (None, Some(e), None);
                 }
                 let compare = v.dst.filter(|_| name.starts_with("v_cmp"));
                 let dst = compare.iter().chain(&v.carry).find_map(|op| match *op {
                     Operand::Scalar { code, .. } if code != NULL => Some((code, e)),
                     _ => None,
                 });
-                (dst, None)
+                (dst, None, None)
             }
-            _ => (None, None),
+            _ => (None, None, None),
         }
     }
 
@@ -294,34 +325,111 @@ impl HelperBits {
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
-pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
-    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let ops: Vec<&Operand> = match &i.fields {
+pub(super) fn reads_mask_as_data(st: &Structured, through_phi: &HashSet<Value>, i: &Inst) -> bool {
+    // Reading the SCC of a mask operation (e.g. `s_cselect`) reads the whole
+    // wave's condition as data.
+    if matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_))
+        && i.read(Reg::Scc).is_some_and(|s| st.sccs.contains_key(&s))
+    {
+        return true;
+    }
+    let written_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+    let is_mask = |v: Value| written_mask(v) || through_phi.contains(&v);
+    let has_op = |op: &Operand| match *op {
+        Operand::Scalar { code, dwords } if code != NULL => {
+            (0..dwords).any(|k| i.read(Reg::S(code + k)).is_some_and(is_mask))
+        }
+        _ => false,
+    };
+    match &i.fields {
         // A mask operation (its result a mask) is no data use.
         Fields::Sop { .. }
             if i.writes
                 .iter()
-                .any(|&(r, w)| matches!(r, Reg::S(_)) && is_mask(w)) =>
+                .any(|&(r, w)| matches!(r, Reg::S(_)) && written_mask(w)) =>
         {
-            return false;
+            false
         }
-        Fields::Sop { src, .. } => src.iter().collect(),
-        Fields::Valu(v)
-            if !matches!(i.name(), "v_cndmask_b32") && !i.name().contains("_co_ci_") =>
-        {
-            v.src.iter().collect()
+        Fields::Sop { src, .. } => src.iter().any(has_op),
+        Fields::Valu(v) => {
+            let ops = if super::uniform::lane_bit_operand(i).is_some() {
+                v.src.get(..2).unwrap_or(&v.src)
+            } else {
+                &v.src
+            };
+            ops.iter().any(has_op)
         }
-        _ => return false,
-    };
-    ops.into_iter().any(|op| match *op {
-        Operand::Scalar { code, .. } if code != NULL => i.read(Reg::S(code)).is_some_and(is_mask),
+        Fields::Buffer { soffset, .. } => has_op(soffset),
+        Fields::Ds { .. } | Fields::Flat { .. } => {
+            let sources = super::uniform::source_regs(i);
+            i.reads
+                .iter()
+                .any(|&(r, v)| matches!(r, Reg::S(_)) && sources.has(r) && is_mask(v))
+        }
         _ => false,
-    })
+    }
+}
+
+/// If constant mask `k` repeats the same 4-bit pattern across every 2x2 pixel
+/// quad of the wave, returns that 4-bit quad pattern. In pixel shaders every
+/// host wave preserves `lane % 4` within each quad, so a quad-periodic constant
+/// mask is exact on any host wave size.
+fn quad_periodic_nibble(k: u64, wave64: bool) -> Option<u32> {
+    let nibble = (k & 0xF) as u32;
+    let repeated = u64::from(nibble) * 0x1111_1111_1111_1111;
+    let mask = if wave64 {
+        u64::MAX
+    } else {
+        u64::from(u32::MAX)
+    };
+    ((k & mask) == (repeated & mask)).then_some(nibble)
+}
+
+/// Ordinary SSA joins can also carry ballot words as numeric SGPRs.
+pub(super) fn mask_word_joins(st: &Structured, p: &Program) -> HashSet<Value> {
+    let mut users = HashMap::<Value, Vec<Value>>::new();
+    for phi in p.blocks.iter().flat_map(|b| &b.phis) {
+        for &arg in &phi.args {
+            users.entry(arg).or_default().push(phi.value);
+        }
+    }
+    let mut work: Vec<_> = st.masks.keys().chain(st.highs.keys()).copied().collect();
+    let mut joins = HashSet::new();
+    while let Some(v) = work.pop() {
+        if let Some(phis) = users.remove(&v) {
+            work.extend(phis.into_iter().filter(|&phi| joins.insert(phi)));
+        }
+    }
+    joins
+}
+
+/// The SSA words of a selector or carry-in that uses the lane's own bit.
+pub(super) fn lane_operand(inst: &Inst) -> Option<(Value, Option<Value>)> {
+    let Operand::Scalar { code, dwords } = super::uniform::lane_bit_operand(inst)? else {
+        return None;
+    };
+    let lo = inst.read(Reg::S(code))?;
+    let hi = if dwords == 2 {
+        Some(inst.read(Reg::S(code + 1))?)
+    } else {
+        None
+    };
+    Some((lo, hi))
 }
 
 impl<'a> Lower<'a> {
-    /// Le masque initial d'EXEC dépend de la taille de la queue. Un mot de
-    /// masque construit comme donnée peut aussi contenir des lanes hors EXEC.
+    pub(super) fn lane_operand_bits(&self, inst: &Inst) -> Option<Bool> {
+        let (lo, hi) = lane_operand(inst)?;
+        self.x.st.mask_bits(lo, hi).or_else(|| {
+            ((self.console_lanes && (!self.split || self.console_cf))
+                || self.mask_data == MaskData::Mesh
+                || self.s.pixel)
+                .then(|| self.x.st.other_mask_bits(lo, hi))
+                .flatten()
+        })
+    }
+
+    /// Initial EXEC also depends on the size of a partial dispatch.
     pub(super) fn active_mask(&mut self, v: Value, mask: Bool, at: usize) -> Result<V, Why> {
         let bit = self.boolean(mask, at)?;
         Ok(if self.x.st.active.contains(&v) {
@@ -347,26 +455,24 @@ impl<'a> Lower<'a> {
             // No lane anywhere: 0 whoever holds the mask.
             return Ok(self.s.m.i32(0));
         }
-        if self.console_cf {
-            // Every lane runs every block: the mask's bits are the lanes'
-            // own, both halves' words exchanged.
-            if let Some(&xy) = self.ballots.get(&lo) {
-                return Ok(if high { xy.1 } else { xy.0 });
-            }
-            let at = match self.def_block.get(&lo) {
-                None => self.s.entry,
-                Some(&b) if b == self.cur_ir => self.cur,
-                Some(&b) => self.tail[b].ok_or("a lane mask written after its use")?,
-            };
-            let bit = self.active_mask(lo, m, at)?;
-            let xy = self.console_ballot(at, bit);
-            self.ballots.insert(lo, xy);
-            return Ok(if high { xy.1 } else { xy.0 });
-        }
-        if self.split {
+        if self.split && !self.console_cf {
             return Err("a lane mask read whole in a wave64 program split in halves");
         }
-        if resolved || !self.x.st.active.contains(&lo) {
+        if self.console_cf && self.partial_console_wave() && !self.x.st.active.contains(&lo) {
+            return Err("a numeric mask that may set bits beyond a partial console wave");
+        }
+        let made = self.def_block.get(&lo).copied();
+        let mesh_whole = self.mask_data == MaskData::Mesh
+            && !resolved
+            && self
+                .s
+                .threads
+                .is_some_and(|t| t.iter().product::<u32>().is_multiple_of(self.wave()))
+            && self
+                .uniform
+                .as_ref()
+                .is_some_and(|u| u.control(made.unwrap_or(0)) == super::uniform::Level::Group);
+        if !self.console_cf && (resolved || !self.x.st.active.contains(&lo) && !mesh_whole) {
             // Lanes of the mask are in other blocks (lanes that left a
             // loop, say), so no ballot here holds them. In compute the
             // console flow has the mask: every lane runs every block there.
@@ -379,37 +485,162 @@ impl<'a> Lower<'a> {
         let (x, y) = match self.ballots.get(&lo) {
             Some(&xy) => xy,
             None => {
-                let at = match self.def_block.get(&lo) {
+                let at = match made {
                     // Program inputs (EXEC on entry).
                     None => self.s.entry,
-                    Some(&b) if b == self.cur_ir => self.cur,
-                    Some(&b) => self.tail[b].ok_or("a lane mask written after its use")?,
+                    Some(b) if b == self.cur_ir => self.cur,
+                    Some(b) => self.tail[b].ok_or("a lane mask written after its use")?,
                 };
                 if !self.balloting.insert(lo) {
                     return Err("a lane mask whose lanes depend on its own value");
                 }
-                let bit = self.boolean(m, at);
+                let bit = self.active_mask(lo, m, at);
                 self.balloting.remove(&lo);
-                let bit = self.with_partial(at, bit?);
-                let console = self.console_bit(lo, at, bit)?;
-                let i32t = self.s.t.i32;
-                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-                let r = self.s.op(
-                    at,
-                    "waveActiveBallot",
-                    Attr::NoUnwind,
-                    four,
-                    116,
-                    &[console],
-                );
-                self.s.flags |= flags::WAVE_OPS;
-                let xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
-                let xy = self.alone(self.helper_bits.exec_at(lo), at, bit, xy)?;
+                let bit = bit?;
+                let xy = if self.console_cf {
+                    self.console_ballot(at, bit)
+                } else if self.mask_data == MaskData::Mesh {
+                    self.mesh_ballot(made.unwrap_or(0), at, bit)?
+                } else {
+                    self.host_mask_ballot(lo, at, bit)?
+                };
                 self.ballots.insert(lo, xy);
                 xy
             }
         };
         Ok(if high { y } else { x })
+    }
+
+    /// SCC of a lane-mask operation or compare read as data (`s_cselect`,
+    /// `s_addc`, joins, or console-flow branches): whether some lane of the
+    /// wave has its bit set (negated for `s_cmp_eq`).
+    pub(super) fn scc_mask_bit(&mut self, v: Value) -> Result<V, Why> {
+        if let Some(&Val::Bit(x)) = self.vals.get(&v) {
+            return Ok(x);
+        }
+        let &(mask, negated) = self.x.st.sccs.get(&v).ok_or(LANE_MASK)?;
+        let made = self.def_block.get(&v).copied();
+        let at = match made {
+            None => self.s.entry,
+            Some(b) if b == self.cur_ir => self.cur,
+            Some(b) => self.tail[b].ok_or("a lane mask written after its use")?,
+        };
+        let active = self.x.st.scc_active.contains(&v);
+        let r = if self.console_cf {
+            if self.partial_console_wave() && !active {
+                return Err("a numeric mask that may set bits beyond a partial console wave");
+            }
+            let bit = self.boolean(mask, at)?;
+            let bit = self.with_partial(at, bit);
+            let (lo, hi) = self.console_ballot(at, bit);
+            let or = self.s.m.bin(at, Bin::Or, lo, hi);
+            let z = self.s.m.i32(0);
+            let p = if negated { pred::EQ } else { pred::NE };
+            self.s.m.cmp(at, p, or, z)
+        } else {
+            match self.mask_data {
+                MaskData::Console => {
+                    if self.split || !active {
+                        return Err(if self.console_flow_runs() && !self.x.per_lane_only {
+                            super::CONSOLE_FLOW
+                        } else {
+                            "a lane mask holding lanes elsewhere read as data"
+                        });
+                    }
+                    let bit = self.boolean(mask, at)?;
+                    let bit = self.with_partial(at, bit);
+                    let any =
+                        self.s
+                            .op(at, "waveAnyTrue", Attr::NoUnwind, self.s.t.i1, 113, &[bit]);
+                    self.s.flags |= flags::WAVE_OPS;
+                    if negated {
+                        let t = self.s.m.bool(true);
+                        self.s.m.bin(at, Bin::Xor, any, t)
+                    } else {
+                        any
+                    }
+                }
+                MaskData::Host => {
+                    if !active {
+                        return Err(LANE_MASK);
+                    }
+                    let bit = self.boolean(mask, at)?;
+                    let console = self.console_bit(v, at, bit)?;
+                    let any = self.s.op(
+                        at,
+                        "waveAnyTrue",
+                        Attr::NoUnwind,
+                        self.s.t.i1,
+                        113,
+                        &[console],
+                    );
+                    self.s.flags |= flags::WAVE_OPS;
+                    let any = if self.s.pixel {
+                        match self.helper_bits.exec_at(v) {
+                            Helpers::In => any,
+                            Helpers::Out => {
+                                let helper = self.is_helper(at);
+                                self.s.m.select(at, helper, bit, any)
+                            }
+                            Helpers::Other => return Err(HELPER_BITS),
+                        }
+                    } else {
+                        any
+                    };
+                    if negated {
+                        let t = self.s.m.bool(true);
+                        self.s.m.bin(at, Bin::Xor, any, t)
+                    } else {
+                        any
+                    }
+                }
+                MaskData::Mesh => {
+                    let full_group = self
+                        .s
+                        .threads
+                        .is_some_and(|t| t.iter().product::<u32>().is_multiple_of(self.wave()))
+                        && self.uniform.as_ref().is_some_and(|u| {
+                            u.control(made.unwrap_or(0)) == super::uniform::Level::Group
+                        });
+                    if !active && !full_group {
+                        return Err(LANE_MASK);
+                    }
+                    let bit = self.boolean(mask, at)?;
+                    let (lo, hi) = self.mesh_ballot(made.unwrap_or(0), at, bit)?;
+                    let or = self.s.m.bin(at, Bin::Or, lo, hi);
+                    let z = self.s.m.i32(0);
+                    let p = if negated { pred::EQ } else { pred::NE };
+                    self.s.m.cmp(at, p, or, z)
+                }
+                MaskData::None => return Err(LANE_MASK),
+            }
+        };
+        self.vals.insert(v, Val::Bit(r));
+        Ok(r)
+    }
+
+    pub(super) fn partial_console_wave(&self) -> bool {
+        self.partial_active.is_some()
+            || self.s.threads.is_some_and(|t| {
+                !self.s.m.paired_lanes() && !t.iter().product::<u32>().is_multiple_of(self.wave())
+            })
+    }
+
+    fn host_mask_ballot(&mut self, lo: Value, at: usize, bit: V) -> Result<(V, V), Why> {
+        let console = self.console_bit(lo, at, bit)?;
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let r = self.s.op(
+            at,
+            "waveActiveBallot",
+            Attr::NoUnwind,
+            four,
+            116,
+            &[console],
+        );
+        self.s.flags |= flags::WAVE_OPS;
+        let xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
+        self.alone(self.helper_bits.exec_at(lo), at, bit, xy)
     }
 
     /// Whether this lane is a helper lane (a pixel program's, at `at`).
@@ -544,22 +775,24 @@ impl<'a> Lower<'a> {
                 // lane is set", is each lane's own bit, as a mask
                 // operation's is in a branch (structurisation's rule).
                 Err(w) => match self.count_scc(v) {
-                    Some(m) if self.mask_data == MaskData::None => self.boolean(m, at),
+                    Some(m) if self.mask_data == MaskData::Mesh => self.boolean(m, at),
                     _ => Err(w),
                 },
             },
-            Atom::Phi(id) => {
-                if let Some(&v) = self.mask_phis.get(&id) {
+            Atom::Phi(lo, hi) => {
+                let key = (lo, hi);
+                if let Some(&v) = self.mask_phis.get(&key) {
                     return Ok(v);
                 }
-                let &(b, i) = self
+                let &(b, _) = self
                     .phi_at
-                    .get(&id)
+                    .get(&lo)
+                    .or_else(|| self.phi_at.get(&hi))
                     .ok_or("a lane-mask join without a phi")?;
                 let blk = self.block[b].ok_or("an unreachable join")?;
                 let v = self.s.m.phi(blk, self.s.t.i1);
-                self.mask_phis.insert(id, v);
-                self.pending_masks.push((v, b, i));
+                self.mask_phis.insert(key, v);
+                self.pending_masks.push((v, b, key));
                 Ok(v)
             }
             // shortcut: "some lane of the quad is set" is taken as true: the
@@ -571,7 +804,7 @@ impl<'a> Lower<'a> {
             // per-lane form has no bit of a mask held as a number to test
             // (a select or carry on one, which the split test does not
             // see): the console flow has.
-            Atom::Opaque(_) | Atom::Constant(_) if self.split && !self.console_cf => {
+            Atom::Opaque(..) | Atom::Constant(_) if self.split && !self.console_cf => {
                 Err(if self.x.per_lane_only || !self.console_flow_runs() {
                     "a lane mask held as a number in a wave64 program split in halves"
                 } else {
@@ -580,20 +813,17 @@ impl<'a> Lower<'a> {
             }
             // With console lanes, a mask held as a number is the console's:
             // the lane tests its own bit.
-            Atom::Opaque(v) if self.console_lanes => {
+            Atom::Opaque(lo, hi) if self.console_lanes || self.mask_data == MaskData::Mesh => {
                 // The number may itself be known only as this mask's dword
                 // (a mask copied dword by dword): no number to test then.
-                if !self.opaque_open.insert(v) {
+                if !self.opaque_open.insert((lo, hi)) {
                     return Err("an opaque lane mask");
                 }
                 let words = (|| {
-                    let hi = match self.pair_high(v) {
-                        Some(h) => Some(self.get(h)?),
-                        None => None,
-                    };
-                    Ok((self.get(v)?, hi))
+                    let hi = (lo != hi).then(|| self.get(hi)).transpose()?;
+                    Ok((self.get(lo)?, hi))
                 })();
-                self.opaque_open.remove(&v);
+                self.opaque_open.remove(&(lo, hi));
                 let (lo, hi) = words?;
                 let word = |w: Val| match w {
                     Val::I32(x) => Ok(x),
@@ -603,14 +833,69 @@ impl<'a> Lower<'a> {
                 let hi = hi.map(word).transpose()?;
                 Ok(self.lane_bit(at, lo, hi))
             }
-            Atom::Constant(k) if self.console_lanes => {
+            Atom::Constant(k) if self.console_lanes || self.mask_data == MaskData::Mesh => {
                 let lo = self.s.m.i32(k as u32);
                 let hi = self.s.m.i32((k >> 32) as u32);
                 Ok(self.lane_bit(at, lo, Some(hi)))
             }
-            Atom::Opaque(_) => Err("an opaque lane mask"),
+            // In pixel shaders a quad-periodic constant mask tests only the
+            // lane's position in its 2x2 quad (lane % 4), which is identical
+            // on every host wave size.
+            Atom::Constant(k)
+                if self.s.pixel && quad_periodic_nibble(k, self.x.native.wave64).is_some() =>
+            {
+                let nibble = quad_periodic_nibble(k, self.x.native.wave64).expect("checked");
+                Ok(self.quad_bit(at, nibble))
+            }
+            Atom::Opaque(lo, hi) if self.s.pixel => {
+                if !self.opaque_open.insert((lo, hi)) {
+                    return Err("an opaque lane mask");
+                }
+                let words = (|| {
+                    let hi = (lo != hi).then(|| self.get(hi)).transpose()?;
+                    Ok((self.get(lo)?, hi))
+                })();
+                self.opaque_open.remove(&(lo, hi));
+                let (Val::I32(lo), hi) = words? else {
+                    return Err("an opaque lane mask");
+                };
+                let lo_k = self.s.m.int_value(lo).ok_or("an opaque lane mask")?;
+                let hi_k = match hi {
+                    Some(Val::I32(h)) => self.s.m.int_value(h).ok_or("an opaque lane mask")?,
+                    Some(_) => return Err("an opaque lane mask"),
+                    None => 0,
+                };
+                let full = u64::from(lo_k as u32) | (u64::from(hi_k as u32) << 32);
+                let nibble = quad_periodic_nibble(full, self.x.native.wave64)
+                    .ok_or("a constant lane mask")?;
+                Ok(self.quad_bit(at, nibble))
+            }
+            Atom::Opaque(..) => Err("an opaque lane mask"),
             Atom::Constant(_) => Err("a constant lane mask"),
         }
+    }
+
+    /// Bit `lane & 3` of a 4-bit quad mask `nibble` (pixel shaders).
+    fn quad_bit(&mut self, at: usize, nibble: u32) -> V {
+        let lane = self.s.op(
+            at,
+            "waveGetLaneIndex",
+            Attr::ReadOnly,
+            self.s.t.i32,
+            111,
+            &[],
+        );
+        self.s.flags |= flags::WAVE_OPS;
+        let (k3, one, z, pat) = (
+            self.s.m.i32(3),
+            self.s.m.i32(1),
+            self.s.m.i32(0),
+            self.s.m.i32(nibble),
+        );
+        let q = self.s.m.bin(at, Bin::And, lane, k3);
+        let t = self.s.m.bin(at, Bin::LShr, pat, q);
+        let t = self.s.m.bin(at, Bin::And, t, one);
+        self.s.m.cmp(at, pred::NE, t, z)
     }
 
     /// This lane's bit of the mask `lo`, `hi` (wave64; host lane = console
@@ -634,14 +919,19 @@ impl<'a> Lower<'a> {
             let t = self.s.m.bin(at, Bin::And, t, one);
             return self.s.m.cmp(at, pred::NE, t, z);
         }
-        let lane = self.s.op(
-            at,
-            "waveGetLaneIndex",
-            Attr::ReadOnly,
-            self.s.t.i32,
-            111,
-            &[],
-        );
+        let lane = if self.s.mesh.is_some() {
+            self.lane_index()
+        } else {
+            self.s.flags |= flags::WAVE_OPS;
+            self.s.op(
+                at,
+                "waveGetLaneIndex",
+                Attr::ReadOnly,
+                self.s.t.i32,
+                111,
+                &[],
+            )
+        };
         let (k31, k32, one, z) = (
             self.s.m.i32(31),
             self.s.m.i32(32),
@@ -659,43 +949,6 @@ impl<'a> Lower<'a> {
         let t = self.s.m.bin(at, Bin::LShr, word, sh);
         let t = self.s.m.bin(at, Bin::And, t, one);
         self.s.m.cmp(at, pred::NE, t, z)
-    }
-
-    /// The value of the high dword of the wave64 register pair whose low
-    /// dword holds `lo` (none in wave32).
-    pub(super) fn pair_high(&self, lo: Value) -> Option<Value> {
-        if !self.x.native.wave64 {
-            return None;
-        }
-        let p = self.x.p;
-        let pick = |reg: Reg| match reg {
-            Reg::S(c) => Some(Reg::S(c + 1)),
-            _ => None,
-        };
-        if let Some(&(reg, _)) = p.inputs.iter().find(|i| i.1 == lo) {
-            let h = pick(reg)?;
-            return p.inputs.iter().find(|i| i.0 == h).map(|i| i.1);
-        }
-        if let Some(&(b, i)) = self.phi_at.get(&lo) {
-            let h = pick(p.blocks[b].phis[i].reg)?;
-            return p.blocks[b]
-                .phis
-                .iter()
-                .find(|q| q.reg == h)
-                .map(|q| q.value);
-        }
-        // Written with it by one instruction; else (two instructions, one
-        // for each dword) the dword the mask's reader takes with it.
-        let together = || {
-            let b = *self.def_block.get(&lo)?;
-            let inst = p.blocks[b]
-                .insts
-                .iter()
-                .find(|i| i.writes.iter().any(|w| w.1 == lo))?;
-            let &(reg, _) = inst.writes.iter().find(|w| w.1 == lo)?;
-            inst.write(pick(reg)?)
-        };
-        together().or_else(|| self.x.st.pairs.get(&lo).copied())
     }
 
     pub(super) fn is_mask(&self, v: Option<Value>) -> bool {

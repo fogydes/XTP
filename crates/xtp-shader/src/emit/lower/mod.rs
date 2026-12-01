@@ -290,12 +290,13 @@ struct Lower<'a> {
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
     phi_at: HashMap<Value, (usize, usize)>,
-    mask_phis: HashMap<Value, V>,
-    pending_masks: Vec<(V, usize, usize)>,
+    mask_phis: HashMap<(Value, Value), V>,
+    pending_masks: Vec<(V, usize, (Value, Value))>,
     data_phis: Vec<(V, usize, usize)>,
     read_phis: HashSet<Value>,
-    /// Une somme f64 de lanes masquées lit les votes de la vague console.
-    emitted_double_count: bool,
+    /// Compute: whether any instruction reads a lane mask as data or holds a
+    /// mask as a number, so partial-wave scalar mask ops need numeric words.
+    has_mask_data: bool,
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     group_base_row: Option<V>,
@@ -386,7 +387,7 @@ struct Lower<'a> {
     /// Ballots of masks read as data, by low dword: (low, high).
     ballots: HashMap<Value, (V, V)>,
     /// Masks held as numbers whose number is being read (see `atom`).
-    opaque_open: HashSet<Value>,
+    opaque_open: HashSet<(Value, Value)>,
     /// Masks whose ballot is being built: a mask whose lane bit needs its
     /// own value as a number (an opaque mask keyed by a dword it shares
     /// with another) would otherwise recurse until the stack overflows.
@@ -630,6 +631,7 @@ impl<'a> Lower<'a> {
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
         let mut console_lanes = false;
+        let mut has_mask_data = false;
         let mut split = false;
         let mut group_reads = false;
         let mut wants_console_flow = false;
@@ -669,12 +671,13 @@ impl<'a> Lower<'a> {
                     || i.name().starts_with("v_permlane")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
             };
+            let mask_joins = mask::mask_word_joins(x.st, p);
             let whole = |i: &Inst| {
                 let n = i.name();
                 (n.contains("permute") && n != "ds_bpermute_b32")
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
-                    || reads_mask_as_data(x.st, i)
+                    || reads_mask_as_data(x.st, &mask_joins, i)
             };
             let reads_whole = insts().any(whole);
             let masks_held = {
@@ -690,15 +693,12 @@ impl<'a> Lower<'a> {
                     insts()
                         .filter(|_| numeric_selects)
                         .filter_map(|i| match &i.fields {
-                            Fields::Valu(v) if i.name() == "v_cndmask_b32" => match v.src.get(2) {
-                                Some(&Operand::Scalar { code, .. }) => i.read(Reg::S(code)),
-                                _ => None,
-                            },
+                            Fields::Valu(_) => mask::lane_operand(i),
                             _ => None,
                         });
                 let selectors = selectors
-                    .filter(|m| !x.st.masks.contains_key(m))
-                    .filter_map(|m| x.st.others.get(&m).copied());
+                    .filter(|&(lo, hi)| x.st.mask_bits(lo, hi).is_none())
+                    .filter_map(|(lo, hi)| x.st.other_mask_bits(lo, hi));
                 let mut all: Vec<Bool> =
                     x.st.guards
                         .iter()
@@ -714,9 +714,10 @@ impl<'a> Lower<'a> {
                     x.st.bools
                         .support(g)
                         .iter()
-                        .any(|a| matches!(a, Atom::Opaque(_) | Atom::Constant(_)))
+                        .any(|a| matches!(a, Atom::Opaque(..) | Atom::Constant(_)))
                 })
             };
+            has_mask_data = masks_held || insts().any(|i| reads_mask_as_data(x.st, &mask_joins, i));
             console_lanes = reads_whole || masks_held || insts().any(in_half);
             let wave = if x.native.wave64 { 64 } else { 32 };
             let one_wave = cs.threads.iter().product::<u32>() <= wave;
@@ -805,11 +806,15 @@ impl<'a> Lower<'a> {
                 })
             });
             wants_console_flow |= x.target.runs(wave)
-                && lane_access_outside_sections
-                && x.st
-                    .exits
-                    .iter()
-                    .any(|e| matches!(*e, LaneExit::Branch { when, .. } if !uniform(when)))
+                && (x.native.wave64
+                    && insts().any(|i| {
+                        i.name() == "s_mov_b32"
+                            && i.writes.iter().any(|&(r, _)| uniform::is_exec(r))
+                    })
+                    || lane_access_outside_sections
+                        && x.st.exits.iter().any(
+                            |e| matches!(*e, LaneExit::Branch { when, .. } if !uniform(when)),
+                        ))
                 && !insts().any(|i| i.name().contains("permute") && i.name() != "ds_bpermute_b32");
             if x.console_cf {
                 console_lanes = true;
@@ -897,7 +902,7 @@ impl<'a> Lower<'a> {
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
-            emitted_double_count: false,
+            has_mask_data,
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             group_base_row: None,
@@ -947,6 +952,7 @@ impl<'a> Lower<'a> {
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
                 HwStage::Ps | HwStage::Vs => MaskData::Host,
+                HwStage::Ms => MaskData::Mesh,
                 _ => MaskData::None,
             },
             helper_bits: if x.native.stage == HwStage::Ps {
@@ -1065,6 +1071,9 @@ impl<'a> Lower<'a> {
             self.dispatch_threads();
         }
         self.inputs()?;
+        for &(_, v) in &p.inputs {
+            self.requested_mask_word(v);
+        }
         self.merged_start()?;
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
@@ -1082,7 +1091,13 @@ impl<'a> Lower<'a> {
             self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
             for (i, phi) in p.blocks[b].phis.iter().enumerate() {
                 let val = match phi.reg {
-                    Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
+                    Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing(mask::LANE_MASK),
+                    Reg::S(_)
+                        if self.x.st.masks.contains_key(&phi.value)
+                            || self.x.st.highs.contains_key(&phi.value) =>
+                    {
+                        Val::Missing(mask::LANE_MASK)
+                    }
                     _ if self.bad.contains_key(&phi.value) => Val::Missing(self.bad[&phi.value]),
                     Reg::Scc => {
                         let v = self.s.m.phi(self.cur, self.s.t.i1);
@@ -1097,6 +1112,9 @@ impl<'a> Lower<'a> {
                 };
                 self.vals.insert(phi.value, val);
             }
+            for phi in &p.blocks[b].phis {
+                self.requested_mask_word(phi.value);
+            }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
                 self.inst(b, i)?;
@@ -1109,7 +1127,7 @@ impl<'a> Lower<'a> {
                 }
                 i += 1;
             }
-            self.mask_ok = self.mask_data == MaskData::Console;
+            self.mask_ok = matches!(self.mask_data, MaskData::Console | MaskData::Mesh);
             self.tail[b] = Some(self.cur);
             if self.merged_end(b) {
                 continue;
@@ -1196,7 +1214,7 @@ impl<'a> Lower<'a> {
         let offset = inst.machine.offset;
         let name = inst.name();
         self.mask_ok = match self.mask_data {
-            MaskData::Console => true,
+            MaskData::Console | MaskData::Mesh => true,
             MaskData::Host => {
                 name.starts_with("s_bcnt1_i32_")
                     || name.starts_with("s_ff1_i32_")
@@ -1257,15 +1275,19 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
         }?;
-        if !self.bad.is_empty() {
-            for &(_, w) in &inst.writes {
-                if self.bad.get(&w) == Some(&mask::LANE_MASK)
-                    && let Ok(word) = self.mask_dword(w)
-                {
-                    self.vals.insert(w, Val::I32(word));
-                }
-            }
+        for &(_, w) in &inst.writes {
+            self.requested_mask_word(w);
         }
         Ok(())
+    }
+
+    fn requested_mask_word(&mut self, v: Value) {
+        if self.bad.get(&v) == Some(&mask::LANE_MASK)
+            && !matches!(self.vals.get(&v), Some(Val::I32(_)))
+            && (self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v))
+        {
+            let val = self.mask_dword(v).map_or_else(Val::Missing, Val::I32);
+            self.vals.insert(v, val);
+        }
     }
 }

@@ -100,12 +100,13 @@ const fn sop1(op: u8, sdst: u8, src0: u8) -> u32 {
     0xBE80_0000 | (sdst as u32) << 16 | (op as u32) << 8 | src0 as u32
 }
 
-/// The array v5..v7 = {s0, s1, s8}: two elements and, past them, the first
-/// dword of the UAV the program stores to (its address).
+/// The array v5..v7 = {s0, s1, s11}: two elements and, past them, the fourth
+/// dword of the UAV the program stores to (its format, which has no host
+/// value; dword 0 is now supplied via `VIEW_ADDRESS_LO`).
 const FILL: [u32; 3] = [
     vop1(V_MOV_B32, 5, vgpr(1)),
     vop1(V_MOV_B32, 6, vgpr(2)),
-    vop1(V_MOV_B32, 7, sgpr(8)),
+    vop1(V_MOV_B32, 7, sgpr(11)),
 ];
 
 /// A loop that sets the first 1 + (s3 & 1) elements to s2, one a turn:
@@ -461,8 +462,11 @@ fn a_descriptor_dword_an_array_element_uses_still_stops_the_program() {
         vop1(V_MOVRELS_B32, 0, vgpr(6)),
     ];
     assert_eq!(refusal(&[&FILL, m0, &first]), why);
-    // v_mov_b32 v4, s8; v_movreld_b32 v5, v4: the dword is an element's value.
-    let stored = [vop1(V_MOV_B32, 4, sgpr(8)), vop1(V_MOVRELD_B32, 5, vgpr(4))];
+    // v_mov_b32 v4, s11; v_movreld_b32 v5, v4: the dword is an element's value.
+    let stored = [
+        vop1(V_MOV_B32, 4, sgpr(11)),
+        vop1(V_MOVRELD_B32, 5, vgpr(4)),
+    ];
     assert_eq!(refusal(&[&FILL, m0, &stored, &READ]), why);
     // The register written again under a guard (v_cmpx), which keeps the
     // dword in the lanes outside it, then read: v7 holds the address there.

@@ -315,8 +315,64 @@ impl<'a> Lower<'a> {
         Ok(r)
     }
 
-    /// Mesh: the group-shared slots of first-lane reads and atomic wave
-    /// reductions, two dwords per console wave, made on first use
+    /// Ballot by console thread number, including on hosts with waves
+    /// smaller than 32 or a different assignment of threads to waves.
+    pub(super) fn mesh_ballot(&mut self, block: usize, at: usize, bit: V) -> Result<(V, V), Why> {
+        if self.uniform.as_ref().expect("analysed").control(block) != Level::Group {
+            return Err("a numeric mesh mask defined where the group can diverge");
+        }
+        // A translator-inserted loop limit can return early before this
+        // rendezvous, even if the original control flow reconverges here.
+        if !self.counters.is_empty() {
+            let mut before = vec![block];
+            let mut seen = std::collections::HashSet::new();
+            while let Some(b) = before.pop() {
+                if self.counters.contains_key(&b) {
+                    return Err("a numeric mesh mask reachable from a loop");
+                }
+                if seen.insert(b) {
+                    before.extend(&self.x.p.blocks[b].preds);
+                }
+            }
+        }
+        let slots = self.mesh_slots()?;
+        let flat = self.mesh_thread();
+        let (zero, one, five, k31) = (
+            self.s.m.i32(0),
+            self.s.m.i32(1),
+            self.s.m.i32(5),
+            self.s.m.i32(31),
+        );
+        let stride = self.s.m.i32(self.wave().trailing_zeros());
+        let wave = self.s.m.bin(at, Bin::LShr, flat, stride);
+        let base = self.s.m.bin(at, Bin::Shl, wave, one);
+        let upper = self.s.m.bin(at, Bin::Add, base, one);
+        let lo = self.s.m.element(at, slots, base);
+        let hi = self.s.m.element(at, slots, upper);
+        self.s.m.atomic(at, Rmw::Xchg, lo, zero);
+        self.s.m.atomic(at, Rmw::Xchg, hi, zero);
+        self.group_sync_at(at);
+
+        let within = self.s.m.bin(at, Bin::And, flat, k31);
+        let flag = self.s.m.bin(at, Bin::Shl, one, within);
+        let flag = self.s.m.select(at, bit, flag, zero);
+        let half = if self.x.native.wave64 {
+            let row = self.s.m.bin(at, Bin::LShr, flat, five);
+            self.s.m.bin(at, Bin::And, row, one)
+        } else {
+            zero
+        };
+        let word = self.s.m.bin(at, Bin::Add, base, half);
+        let dst = self.s.m.element(at, slots, word);
+        self.s.m.atomic(at, Rmw::Or, dst, flag);
+        self.group_sync_at(at);
+        let words = (self.s.m.load(at, lo), self.s.m.load(at, hi));
+        self.group_sync_at(at);
+        Ok(words)
+    }
+
+    /// Mesh: the group-shared slots of first-lane reads, ballots and atomic
+    /// wave reductions, two dwords per console wave, made on first use
     /// ([`Lower::xchg`], which only the compute halves' exchange uses
     /// otherwise). Counted in `shared_extra` so `lds_dwords` stays the
     /// program's own LDS size.
@@ -427,7 +483,6 @@ impl<'a> Lower<'a> {
         let bias = self.s.m.i32((1023 - 127) << 20);
         let upper = self.s.m.bin(c, Bin::Add, upper, bias);
         let empty = self.s.m.cmp(c, pred::EQ, count, zero);
-        self.emitted_double_count = true;
         Ok(self.s.m.select(c, empty, zero, upper))
     }
 
@@ -613,6 +668,7 @@ impl<'a> Lower<'a> {
     fn find_value_waterfalls(&self) -> ValueWaterfall {
         let p = self.x.p;
         let st = self.x.st;
+        let mask_joins = super::mask::mask_word_joins(st, p);
         let n = p.blocks.len();
         let order = crate::ir::reverse_postorder(&p.blocks);
         let mut rpo = vec![usize::MAX; n];
@@ -1127,7 +1183,7 @@ impl<'a> Lower<'a> {
                             .sections
                             .get(&b)
                             .is_some_and(|secs| secs.keys().any(|&s| s == i))
-                        || reads_mask_as_data(st, inst);
+                        || reads_mask_as_data(st, &mask_joins, inst);
                     if forbidden {
                         safe = false;
                         break;
@@ -1243,10 +1299,14 @@ impl<'a> Lower<'a> {
 
     /// A group barrier with a group-shared memory fence.
     fn group_sync(&mut self) {
+        self.group_sync_at(self.cur);
+    }
+
+    fn group_sync_at(&mut self, at: usize) {
         let void = self.s.t.void;
         let mode = self.s.m.i32(1 | 8);
         self.s
-            .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            .op(at, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and

@@ -696,11 +696,17 @@ impl<'a> Lower<'a> {
                     EXEC
                 };
                 let lo = inst.read(Reg::S(reg)).ok_or("a branch's mask")?;
-                let &m = self
+                let hi = self
+                    .x
+                    .native
+                    .wave64
+                    .then(|| inst.read(Reg::S(reg + 1)))
+                    .flatten();
+                let m = self
                     .x
                     .st
-                    .masks
-                    .get(&lo)
+                    .mask_bits(lo, hi)
+                    .or_else(|| self.x.st.other_mask_bits(lo, hi))
                     .ok_or("a branch on an untracked mask")?;
                 (self.any_lane(m)?, name.ends_with("nz"))
             }
@@ -725,20 +731,13 @@ impl<'a> Lower<'a> {
         if let Some(&Val::Bit(x)) = self.vals.get(&v) {
             return Ok(x);
         }
-        let &(mask, negated) = self
-            .x
-            .st
-            .sccs
-            .get(&v)
-            .ok_or("an SCC the emitter did not compute")?;
-        // (A compare either way, no `xor` of one: see `branch_term`.)
-        let c = self.cur;
-        let bit = self.boolean(mask, c)?;
-        let (lo, hi) = self.console_ballot(c, bit);
-        let or = self.s.m.bin(c, Bin::Or, lo, hi);
-        let z = self.s.m.i32(0);
-        let p = if negated { pred::EQ } else { pred::NE };
-        Ok(self.s.m.cmp(c, p, or, z))
+        if self.x.st.sccs.contains_key(&v) {
+            return self.scc_mask_bit(v);
+        }
+        if let Some(&Val::Missing(why)) = self.vals.get(&v) {
+            return Err(why);
+        }
+        Err("an SCC the emitter did not compute")
     }
 
     /// A forward edge into loop header `to` (from DXIL block `via`) starts
@@ -1115,7 +1114,28 @@ impl<'a> Lower<'a> {
             self.s.m.set_phi(phi, incoming);
         }
         // The halves' exchanges would add barriers no block counts.
-        debug_assert!(self.drain.on != Some(true) || self.xchg.is_none());
+        // Mesh ballots are emitted only before loops, where their barriers
+        // cannot affect the drain. Mesh first-lane exchanges disable it.
+        debug_assert!(self.drain.on != Some(true) || self.xchg.is_none() || self.s.mesh.is_some());
+        while let Some((v, b, key)) = self.pending_masks.pop() {
+            let offset = p.blocks[b].offset;
+            let args = self
+                .x
+                .st
+                .mask_joins
+                .get(&key)
+                .ok_or_else(|| unsupported(offset, "a lane-mask join of an untracked mask"))?;
+            let mut incoming = Vec::new();
+            for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                let Some(qb) = self.tail[q] else { continue };
+                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                let x = self
+                    .boolean(args[n], qb)
+                    .map_err(|w| unsupported(offset, w))?;
+                incoming.push((x, qb));
+            }
+            self.s.m.set_phi(v, incoming);
+        }
         // A phi that only another read phi consumes is live too. Without this, a value with no DXIL form that
         // reaches a read through two joins is taken for dead at the first join and replaced by zero below, and the
         // lowering accepts what it refuses when the same value is read directly.
@@ -1182,28 +1202,31 @@ impl<'a> Lower<'a> {
                     // of a value defined on one edge only). Undefined on
                     // the descriptor's edge where no lane that takes it
                     // reads the register (`unread_on_edge`); a read there
-                    // stops the program, as a direct read does. Only dwords
-                    // that have no host value (addresses, formats): any
-                    // other reason the descriptor load stopped with (a cube
-                    // or MSAA image, a constant buffer's descriptor read as
-                    // data) stops the program as it would without the join.
+                    // stops the program, as a direct read does. Applies to
+                    // dwords that have no host value (addresses, formats,
+                    // constant-buffer descriptors): any other reason the
+                    // descriptor load stopped with (e.g. a cube or MSAA
+                    // image) stops the program as it would without the join.
                     // shortcut: in the console flow (branches taken
                     // wave-wide) the proof follows every path, as no
                     // condition says which way the wave goes, so a dword
                     // that the program reads only behind a flag still fails
                     // it there; such a join keeps the undefined value
-                    // unproven, as before the proof, and counts in
-                    // `emit::UNPROVEN_DESCRIPTOR_JOINS`. The 12 ray-tracing
-                    // resolve compute programs of the characters
-                    // (`CS_RaytracingResolve` f21e9178, 842de0c32bc8dcc5 and
-                    // its family) run so. Wrong if the program reads the
-                    // descriptor's dwords as data on that edge.
+                    // unproven for `DESCRIPTOR_WORD` only, as before the
+                    // proof, and counts in `emit::UNPROVEN_DESCRIPTOR_JOINS`.
+                    // The 12 ray-tracing resolve compute programs of the
+                    // characters (`CS_RaytracingResolve` f21e9178,
+                    // 842de0c32bc8dcc5 and its family) run so. Wrong if the
+                    // program reads the descriptor's dwords as data on that
+                    // edge.
                     (Some(Val::Missing(why)), false)
-                        if why == super::smem::DESCRIPTOR_WORD
-                            && self.descriptor_dword(arg)
+                        if matches!(why, super::smem::DESCRIPTOR_WORD | super::smem::CBV_DATA)
                             && (!read
-                                || self.unread_on_edge(phi.reg, q, b)
-                                || self.console_cf && unproven_join()) =>
+                                || !self.console_cf && self.unread_on_edge(phi.reg, q, b)
+                                || why == super::smem::DESCRIPTOR_WORD
+                                    && self.descriptor_dword(arg)
+                                    && self.console_cf
+                                    && unproven_join()) =>
                     {
                         self.s.m.undef(self.s.t.i32)
                     }
@@ -1219,16 +1242,41 @@ impl<'a> Lower<'a> {
                         self.s.m.undef(self.s.t.i32)
                     }
                     (Some(Val::Missing(super::mask::LANE_MASK)), false)
-                        if self.x.console_cf
-                            && self.emitted_double_count
-                            && self.read_phis.contains(&phi.value)
+                        if read
+                            && matches!(
+                                self.mask_data,
+                                super::mask::MaskData::Console | super::mask::MaskData::Mesh
+                            )
                             && !self.bad.contains_key(&arg)
-                            && (self.x.st.masks.contains_key(&arg)
-                                || self.x.st.highs.contains_key(&arg)) =>
+                            && (st.masks.contains_key(&arg) || st.highs.contains_key(&arg)) =>
                     {
-                        // Le vote doit être émis à la définition du masque,
-                        // avant de résoudre les jonctions dont il dépend.
+                        // Place the ballot at its definition on the next
+                        // pass, where it sees all original participants.
                         return Err(Stop::Retry(arg, super::mask::LANE_MASK));
+                    }
+                    // SCC of a mask operation joined with a scalar SCC: in the
+                    // console flow (or across a uniform branch) the wave-wide
+                    // mask condition is exact; across a per-lane skip in
+                    // compute, retry in the console flow so the wave skips
+                    // together.
+                    (Some(Val::Missing(super::mask::LANE_MASK)) | None, true)
+                        if read && st.sccs.contains_key(&arg) =>
+                    {
+                        let per_lane = !self.console_cf
+                            && matches!(st.exits[q], LaneExit::Branch { when, .. }
+                                if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))));
+                        if per_lane {
+                            let why = if self.console_flow_runs() && !self.x.per_lane_only {
+                                super::CONSOLE_FLOW
+                            } else {
+                                super::mask::LANE_MASK
+                            };
+                            return Err(Stop::Retry(phi.value, why));
+                        }
+                        match self.scc_mask_bit(arg) {
+                            Ok(x) => x,
+                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+                        }
                     }
                     (Some(Val::Missing(why)), _) if self.read_phis.contains(&phi.value) => {
                         return Err(Stop::Retry(phi.value, why));
@@ -1245,26 +1293,6 @@ impl<'a> Lower<'a> {
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
-        }
-        while let Some((v, b, i)) = self.pending_masks.pop() {
-            let phi = &p.blocks[b].phis[i];
-            let offset = p.blocks[b].offset;
-            let mut incoming = Vec::new();
-            for (n, &q) in p.blocks[b].preds.iter().enumerate() {
-                let Some(qb) = self.tail[q] else { continue };
-                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
-                // Console flow: every lane arrives by every edge, so a join
-                // also takes masks that are constants or built from scalars.
-                let arg = &phi.args[n];
-                let others = self.console_cf.then(|| self.x.st.others.get(arg)).flatten();
-                let m =
-                    *self.x.st.masks.get(arg).or(others).ok_or_else(|| {
-                        unsupported(offset, "a lane-mask join of an untracked mask")
-                    })?;
-                let x = self.boolean(m, qb).map_err(|w| unsupported(offset, w))?;
-                incoming.push((x, qb));
-            }
-            self.s.m.set_phi(v, incoming);
         }
         Ok(())
     }
@@ -1434,34 +1462,102 @@ impl<'a> Lower<'a> {
                 let to_sgpr = matches!(inst.fields, Fields::Valu(_))
                     && inst.writes.iter().any(|w| matches!(w.0, Reg::S(_)));
                 let lane_read = to_sgpr && !inst.name().starts_with("v_cmp");
-                if (runs || per_lane && lane_read)
-                    && inst
-                        .reads
-                        .iter()
-                        .any(|(r, v)| t.regs.contains(r) || t.values.contains(v))
-                {
-                    let writes_exec = inst
-                        .writes
-                        .iter()
-                        .any(|w| matches!(w.0, Reg::S(c) if c == EXEC || c == EXEC + 1));
-                    let branch = i == last
-                        && matches!(inst.fields, Fields::Sopp { .. })
-                        && inst.name().starts_with("s_cbranch_");
-                    if per_lane && branch {
-                        // The block's exit decides with the condition.
-                    } else if per_lane && matches!(inst.fields, Fields::Sop { .. }) && !writes_exec
-                    {
-                        for &(r, v) in &inst.writes {
-                            if !t.regs.contains(&r) {
-                                t.regs.push(r);
+                // Proven waterfall compares lower to constant true and never
+                // read their operands in DXIL.
+                if per_lane && self.x.res.waterfall.compares.contains(&(at, i)) {
+                    t.regs
+                        .retain(|r| !matches!(r, Reg::S(_)) || inst.write(*r).is_none());
+                    continue;
+                }
+                let has_tainted_read = inst
+                    .reads
+                    .iter()
+                    .any(|(r, v)| t.regs.contains(r) || t.values.contains(v));
+                if has_tainted_read {
+                    let mut real_read = false;
+                    let mut keep_old_writes = Vec::new();
+                    if per_lane {
+                        let sources = super::uniform::source_regs(inst);
+                        let old_used = super::valu::computes_with_old(inst.name());
+                        let old_kept = super::uniform::keeps_old(inst);
+                        for &(r, v) in &inst.reads {
+                            if !t.regs.contains(&r) && !t.values.contains(&v) {
+                                continue;
                             }
-                            if !t.values.contains(&v) {
-                                t.values.push(v);
+                            if self.is_tracked_descriptor_operand((at, i), inst, r) {
+                                continue;
                             }
+                            if matches!(r, Reg::V(_))
+                                && !sources.has(r)
+                                && !old_used
+                                && let Some(w) = inst.write(r)
+                            {
+                                if skips || old_kept {
+                                    keep_old_writes.push((r, w));
+                                }
+                                continue;
+                            }
+                            if skips
+                                && matches!(r, Reg::V(_))
+                                && let Some(w) = inst.write(r)
+                            {
+                                keep_old_writes.push((r, w));
+                            }
+                            real_read = true;
                         }
-                        continue;
                     } else {
-                        return false;
+                        real_read = true;
+                    }
+                    if real_read && (runs || per_lane && lane_read) {
+                        let writes_exec = inst
+                            .writes
+                            .iter()
+                            .any(|w| matches!(w.0, Reg::S(c) if c == EXEC || c == EXEC + 1));
+                        let branch = i == last
+                            && matches!(inst.fields, Fields::Sopp { .. })
+                            && inst.name().starts_with("s_cbranch_");
+                        let plain_copy = matches!(&inst.fields, Fields::Valu(v)
+                            if inst.name() == "v_mov_b32"
+                                && v.abs == 0
+                                && v.neg == 0
+                                && !v.clamp
+                                && v.omod == 0
+                                && v.sdwa.is_none()
+                                && v.dpp.is_none());
+                        let waterfall_read = inst.name() == "v_readfirstlane_b32"
+                            && inst
+                                .writes
+                                .first()
+                                .is_some_and(|w| self.x.res.waterfall.reads.contains(&w.1));
+                        if per_lane && branch {
+                            // The block's exit decides with the condition.
+                        } else if per_lane
+                            && ((matches!(inst.fields, Fields::Sop { .. })
+                                && !writes_exec
+                                && !inst.name().starts_with("s_setreg"))
+                                || plain_copy
+                                || waterfall_read)
+                        {
+                            for &(r, v) in &inst.writes {
+                                if !t.regs.contains(&r) {
+                                    t.regs.push(r);
+                                }
+                                if !t.values.contains(&v) {
+                                    t.values.push(v);
+                                }
+                            }
+                            continue;
+                        } else {
+                            return false;
+                        }
+                    }
+                    for (r, w) in keep_old_writes {
+                        if !t.regs.contains(&r) {
+                            t.regs.push(r);
+                        }
+                        if !t.values.contains(&w) {
+                            t.values.push(w);
+                        }
                     }
                 }
                 if per_lane && to_sgpr {
@@ -1469,7 +1565,10 @@ impl<'a> Lower<'a> {
                         .retain(|r| !matches!(r, Reg::S(_)) || inst.write(*r).is_none());
                 }
                 if !skips && (per_lane || scalar) {
-                    t.regs.retain(|r| inst.write(*r).is_none());
+                    let v_keeps_old = per_lane && super::uniform::keeps_old(inst);
+                    t.regs.retain(|r| {
+                        inst.write(*r).is_none() || (v_keeps_old && matches!(r, Reg::V(_)))
+                    });
                 }
             }
             if t.regs.is_empty() {
@@ -1540,6 +1639,33 @@ impl<'a> Lower<'a> {
         true
     }
 
+    /// Whether `reg` is read only as a tracked resource or sampler descriptor
+    /// operand of `inst` at `site` (lowered from `self.descriptors`, not from
+    /// the register's data value).
+    fn is_tracked_descriptor_operand(&self, site: (usize, usize), inst: &Inst, reg: Reg) -> bool {
+        let within = |o: &Operand| match (*o, reg) {
+            (Operand::Scalar { code, dwords }, Reg::S(r)) => (code..code + dwords).contains(&r),
+            _ => false,
+        };
+        match &inst.fields {
+            Fields::Smem { base, soffset, .. } => {
+                inst.name().starts_with("s_buffer_")
+                    && within(base)
+                    && !within(soffset)
+                    && self.descriptors.contains_key(&(site, false))
+            }
+            Fields::Buffer { rsrc, soffset, .. } => {
+                within(rsrc) && !within(soffset) && self.descriptors.contains_key(&(site, false))
+            }
+            Fields::Image { rsrc, sampler, .. } => {
+                (within(rsrc) && self.descriptors.contains_key(&(site, false)))
+                    || (sampler.as_ref().is_some_and(within)
+                        && self.descriptors.contains_key(&(site, true)))
+            }
+            _ => false,
+        }
+    }
+
     /// Whether `b` tests an atom of a tainted value ([`Self::unread_on_edge`]).
     fn tests_taint(&self, b: Bool, tainted: &[Value]) -> bool {
         self.x
@@ -1547,7 +1673,7 @@ impl<'a> Lower<'a> {
             .bools
             .support(b)
             .into_iter()
-            .any(|a| atom_of(a).is_some_and(|v| tainted.contains(&v)))
+            .any(|a| atom_reads(a, tainted))
     }
 
     /// The atoms that `b` holding as `holds` decides on `path`, which it
@@ -1559,9 +1685,7 @@ impl<'a> Lower<'a> {
         }
         let mut out = Vec::new();
         for atom in atoms {
-            if self.atom_value(atom, path).is_some()
-                || atom_of(atom).is_some_and(|v| path.tainted.contains(&v))
-            {
+            if self.atom_value(atom, path).is_some() || atom_reads(atom, path.tainted) {
                 continue;
             }
             for value in [false, true] {
@@ -1631,7 +1755,7 @@ impl<'a> Lower<'a> {
     /// two constants, or the same comparison of the same values as an atom
     /// known there.
     fn atom_value(&self, atom: Atom, path: &Path) -> Option<bool> {
-        if atom_of(atom).is_some_and(|v| path.tainted.contains(&v)) {
+        if atom_reads(atom, path.tainted) {
             return None;
         }
         if let Some(&(_, v)) = path.known.iter().find(|k| k.0 == atom) {
@@ -1683,6 +1807,20 @@ impl<'a> Lower<'a> {
             }
             (Fields::Sop { src, imm: None, .. }, Atom::Uniform(_)) if src.len() == 2 => {
                 (name.strip_prefix("s_cmp_")?, [src[0], src[1]])
+            }
+            (
+                Fields::Sop {
+                    src, imm: Some(k), ..
+                },
+                Atom::Uniform(_),
+            ) if src.len() == 1 => {
+                let rest = name.strip_prefix("s_cmpk_")?;
+                let lit = if rest.ends_with("_i32") {
+                    *k as i16 as i32 as u32
+                } else {
+                    u32::from(*k)
+                };
+                (rest, [src[0], Operand::Literal(lit)])
             }
             _ => return None,
         };
@@ -1784,13 +1922,12 @@ struct Path<'p> {
     tainted: &'p [Value],
 }
 
-/// The IR value an atom is of, if any.
-fn atom_of(a: Atom) -> Option<Value> {
+/// Whether an atom depends on any of these IR values.
+fn atom_reads(a: Atom, values: &[Value]) -> bool {
     match a {
-        Atom::Lane(v) | Atom::Uniform(v) | Atom::Phi(v) | Atom::Quad(v) | Atom::Opaque(v) => {
-            Some(v)
-        }
-        Atom::Constant(_) => None,
+        Atom::Lane(v) | Atom::Uniform(v) | Atom::Quad(v) => values.contains(&v),
+        Atom::Phi(lo, hi) | Atom::Opaque(lo, hi) => values.contains(&lo) || values.contains(&hi),
+        Atom::Constant(_) => false,
     }
 }
 
@@ -2420,24 +2557,159 @@ mod tests {
         }
     }
 
-    /// The same join with entry 0 a constant buffer: its descriptor's
-    /// dwords stop with their own reason, which the join keeps.
+    /// The same join with entry 0 a constant buffer: with the retest, the
+    /// CBV edge is proven unread per lane and translates; without the retest,
+    /// reading the joined register on the CBV edge too still stops.
     #[test]
     fn a_join_keeps_the_refusal_of_a_constant_buffers_descriptor() {
-        let r = emit_for(
+        const S_NOP: u32 = 0xBF80_0000;
+        let cs = emit_for(
             &descriptor_join(ResourceType::Cbv),
             crate::emit::Target::ANY,
-        );
+        )
+        .expect("reused CBV registers proven unread on the CBV edge translate");
+        #[cfg(windows)]
+        {
+            use crate::emit::host::{Dispatch, Host, Root, View};
+            let Some(host) = Host::test_device() else {
+                return;
+            };
+            let (root, pso) = host.compute_pipeline(&cs).unwrap();
+            let mut cb = vec![0u32; 64];
+            for (k, slot) in cb.iter_mut().take(32).enumerate() {
+                *slot = 2000 + k as u32;
+            }
+            let views = [View::Cbv(&cb), View::RawUav(32)];
+            let mut user = vec![0; (cs.user_data_dwords() as usize).max(2)];
+            user[1] = 0;
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(user))],
+                        views: &views,
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap();
+            assert_eq!(out[0], vec![5; 32], "data edge");
+        }
+        // Without the retest, every lane reads s8 on the CBV edge too: stops.
+        let mut unread_broken = DESCRIPTOR_JOIN;
+        unread_broken[17] = S_NOP;
+        unread_broken[18] = S_NOP;
+        let mut p = descriptor_join(ResourceType::Cbv);
+        p.code = unread_broken.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let r = emit_for(&p, crate::emit::Target::ANY);
         assert!(
             matches!(
                 r,
                 Err(crate::ShaderError::Unsupported {
-                    what: "a constant buffer's descriptor read as data",
+                    what: "a descriptor's address or format read as data"
+                        | "a constant buffer's descriptor read as data",
                     ..
                 })
             ),
             "{r:?}"
         );
+    }
+
+    /// A descriptor dword copied into a VGPR (`v_mov_b32`) on one branch and
+    /// joined with a number on the other, guarded by `s_cmpk_eq_u32`: proven
+    /// unread on the descriptor's edge for both SRV and CBV descriptors (runs
+    /// on WARP); without the retest, reading the VGPR on the descriptor's
+    /// edge still refuses with the descriptor's own error.
+    #[test]
+    fn a_vgpr_copy_of_a_descriptor_dword_joined_with_data_is_proven_unread() {
+        const S_NOP: u32 = 0xBF80_0000;
+        let words = [
+            0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0302,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (UAV)
+            0xB481_0000, // s_cmpk_eq_u32 s1, 0
+            0xBF85_0009, // s_cbranch_scc1 -> data
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF420_0404,
+            0xFA00_0000, // s_buffer_load_dword s16, s[8:11], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E06_0208, // v_mov_b32 v3, s8 (descriptor dword copied to VGPR)
+            0x7E04_0210, // v_mov_b32 v2, s16
+            0xBF82_0002, // s_branch -> join
+            0x7E06_0289, // data: v_mov_b32 v3, 9
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0xB481_0000, // join: s_cmpk_eq_u32 s1, 0
+            0xBF84_0001, // s_cbranch_scc0 -> store
+            0x7E04_0303, // v_mov_b32 v2, v3 (reads v3 only on the data edge)
+            0xE070_1000,
+            0x8003_0204, // store: buffer_store_dword v2, v4, s[12:15], 0 offen
+            S_ENDPGM,
+        ];
+        for (kind, expected_err) in [
+            (
+                ResourceType::Srv,
+                "a descriptor's address or format read as data",
+            ),
+            (
+                ResourceType::Cbv,
+                "a constant buffer's descriptor read as data",
+            ),
+        ] {
+            let mut p = descriptor_join(kind);
+            p.used[0].stride = 0;
+            p.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let cs = emit_for(&p, crate::emit::Target::ANY)
+                .unwrap_or_else(|e| panic!("{kind:?} should translate: {e}"));
+            #[cfg(windows)]
+            {
+                use crate::emit::host::{Dispatch, Host, Root, Stride, View};
+                if let Some(host) = Host::test_device() {
+                    let (root, pso) = host.compute_pipeline(&cs).unwrap();
+                    let mut buf = vec![0u32; 64];
+                    buf[0] = 42;
+                    let view = match kind {
+                        ResourceType::Cbv => View::Cbv(&buf),
+                        _ => View::Buffer {
+                            data: &buf,
+                            stride: Stride::Raw,
+                        },
+                    };
+                    let views = [view, View::RawUav(32)];
+                    for (choice, want) in [(0, 9), (1, 42)] {
+                        let mut user = vec![0; (cs.user_data_dwords() as usize).max(2)];
+                        user[1] = choice;
+                        let out = host
+                            .dispatch(
+                                &root,
+                                &pso,
+                                &Dispatch {
+                                    roots: vec![(0, Root::Constants(user))],
+                                    views: &views,
+                                    samplers: &[],
+                                    groups: [1, 1, 1],
+                                },
+                            )
+                            .unwrap();
+                        assert_eq!(out[0], vec![want; 32], "{kind:?} s1 = {choice}");
+                    }
+                }
+            }
+            // Without the retest, v3 is read on the descriptor edge too: stops.
+            let mut bad = words;
+            bad[18] = S_NOP;
+            bad[19] = S_NOP;
+            p.code = bad.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let r = emit_for(&p, crate::emit::Target::ANY);
+            assert!(
+                matches!(r, Err(crate::ShaderError::Unsupported { what, .. }) if what == expected_err),
+                "{kind:?}: {r:?}"
+            );
+        }
     }
 
     /// A divergent loop: each lane counts v1 up to `bound` (v0, the thread

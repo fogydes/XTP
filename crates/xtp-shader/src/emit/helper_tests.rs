@@ -1021,3 +1021,78 @@ fn a_wave_reduction_counts_helper_lanes() {
         wrong
     });
 }
+
+/// Quad-periodic constant lane masks (`0xAAAA_AAAA`, `0xCCCC_CCCC`, and a
+/// 64-bit `0x5555_5555_5555_5555` built from two 32-bit dwords) and the SCC
+/// written by `s_and_b32` / `s_and_b64` of a mask: every covered pixel draws
+/// the exact bit for its quad position `place(x, y)` on WARP (4-lane waves)
+/// and on hardware adapters, and the mask SCC reads 1.0 across the wave.
+#[test]
+fn pixel_quad_constant_masks_and_mask_scc_draw_exact_quad_bits() {
+    // Wave32: right column (0xAAAA_AAAA -> places 1, 3), bottom row
+    // (0xCCCC_CCCC -> places 2, 3), and SCC of `s_and_b32 vcc_lo, exec_lo, s10`.
+    let mut w32 = vec![
+        sop1(0x09, EXEC_LO, EXEC_LO),    // s_wqm_b32 exec_lo, exec_lo
+        sop1(0x03, 10, LITERAL),         // s_mov_b32 s10, 0xAAAA_AAAA
+        0xAAAA_AAAA,                     //
+        sop2(0x0E, VCC_LO, EXEC_LO, 10), // s_and_b32 vcc_lo, exec_lo, s10
+        sop2(0x0A, 11, ONE_F, ZERO),     // s_cselect_b32 s11, 1.0, 0
+        vop1(0x01, 3, ZERO),             // v_mov_b32 v3, 0
+        vop1(0x01, 4, ONE_F),            // v_mov_b32 v4, 1.0
+        vop2(0x01, 5, V + 3, 4),         // v_cndmask_b32 v5, v3, v4, vcc_lo
+        sop1(0x03, 12, LITERAL),         // s_mov_b32 s12, 0xCCCC_CCCC
+        0xCCCC_CCCC,                     //
+        sop2(0x0E, VCC_LO, EXEC_LO, 12), // s_and_b32 vcc_lo, exec_lo, s12
+        vop2(0x01, 6, V + 3, 4),         // v_cndmask_b32 v6, v3, v4, vcc_lo
+        vop1(0x01, 7, 11),               // v_mov_b32 v7, s11
+    ];
+    w32.extend(export([5, 6, 7, 4]));
+    w32.push(S_ENDPGM);
+    draw_everywhere(&wave32(w32), 0, |t| {
+        let mut wrong = Vec::new();
+        for (x, y) in t.pixels() {
+            let px = t.at(x, y);
+            let p = place(x, y);
+            let want = [
+                f32::from(u8::from((p & 1) != 0)),
+                f32::from(u8::from(p >= 2)),
+                1.0,
+                1.0,
+            ];
+            if px != want {
+                wrong.push(format!("({x}, {y}) place {p}: {px:?}, not {want:?}"));
+            }
+        }
+        wrong
+    });
+
+    // Wave64: left column (0x5555_5555_5555_5555 -> places 0, 2) built from
+    // two 32-bit moves (`Atom::Opaque`), ANDed with EXEC, plus its SCC.
+    let mut w64 = vec![
+        sop1(0x0A, EXEC_LO, EXEC_LO),    // s_wqm_b64 exec, exec
+        sop1(0x03, 10, LITERAL),         // s_mov_b32 s10, 0x5555_5555
+        0x5555_5555,                     //
+        sop1(0x03, 11, LITERAL),         // s_mov_b32 s11, 0x5555_5555
+        0x5555_5555,                     //
+        sop2(0x0F, VCC_LO, EXEC_LO, 10), // s_and_b64 vcc, exec, s[10:11]
+        sop2(0x0A, 12, ONE_F, ZERO),     // s_cselect_b32 s12, 1.0, 0
+        vop1(0x01, 3, ZERO),             // v_mov_b32 v3, 0
+        vop1(0x01, 4, ONE_F),            // v_mov_b32 v4, 1.0
+        vop2(0x01, 5, V + 3, 4),         // v_cndmask_b32 v5, v3, v4, vcc
+        vop1(0x01, 6, 12),               // v_mov_b32 v6, s12
+    ];
+    w64.extend(export([5, 6, 3, 4]));
+    w64.push(S_ENDPGM);
+    draw_everywhere(&wave64(w64), 0, |t| {
+        let mut wrong = Vec::new();
+        for (x, y) in t.pixels() {
+            let px = t.at(x, y);
+            let p = place(x, y);
+            let want = [f32::from(u8::from((p & 1) == 0)), 1.0, 0.0, 1.0];
+            if px != want {
+                wrong.push(format!("({x}, {y}) place {p}: {px:?}, not {want:?}"));
+            }
+        }
+        wrong
+    });
+}

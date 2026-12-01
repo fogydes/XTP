@@ -492,6 +492,15 @@ pub const RUN_TIME_READS: u8 = 1;
 /// picked at run time (they may be written).
 pub const RUN_TIME_WRITES: u8 = 2;
 
+/// Low 32 bits of the title GPU address (`V#` dword 0) of a buffer view in a
+/// descriptor table (`slot`: root parameter index, `dword`: table dword
+/// offset). Ported from a VIctory fork (`USER_VIEW_ADDRESS` in
+/// `victory-shader/src/emit/shader.rs`).
+pub const VIEW_ADDRESS_LO: RootType = RootType::Other(0x101);
+/// High 16 bits of the title GPU address (bits `0..16`) and byte stride (bits
+/// `16..30`) (`V#` dword 1) of a table buffer view; paired with
+/// [`VIEW_ADDRESS_LO`].
+pub const VIEW_ADDRESS_HI: RootType = RootType::Other(0x102);
 /// Octets entre le début aligné de la vue brute et l'adresse de l'UAV racine.
 pub const ROOT_UAV_BIAS: RootType = RootType::Other(0x103);
 /// Limite de chaque axe d'un DispatchX exprimé en threads, zéro pour un axe entier.
