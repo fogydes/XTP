@@ -221,6 +221,14 @@ pub(crate) struct State {
     tlas_at_submission: Vec<(u64, u32)>,
     /// Validated host views for a post-dispatch ambient pass, if needed.
     ambient: Option<crate::ambient::Bound>,
+    /// The resolve's light image for the neutral probe replacement, decided
+    /// while the ambient views were resolved, so it can run even when they
+    /// were refused for want of a depth.
+    ambient_neutral: Option<crate::ambient::Neutral>,
+    /// A reflection-miss dispatch's rays' image when its tables held no
+    /// picture depth: the light around is put there
+    /// (`XTP_AMBIENT_SPECULAR_BOUND`), without a reflected direction.
+    ambient_boundless: Option<crate::ambient::Boundless>,
     /// The title's graphics and compute root signatures, for
     /// [`State::set_root_signature`].
     title_roots: [usize; 2],
@@ -1990,6 +1998,8 @@ impl State {
     ) -> Result<(), &'static str> {
         self.tlas_at_submission.clear();
         self.ambient = None;
+        self.ambient_neutral = None;
+        self.ambient_boundless = None;
         #[cfg(feature = "diagnostics")]
         list.twin_reader(&p.name);
         // Depth planes whose twins shaders of the list wrote are drawn
@@ -3535,12 +3545,31 @@ impl State {
         }
         list.mark_uav_dirty_for_bind();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
-        if ![x, y, z].contains(&0)
-            && let Some(bound) = self.ambient.take()
-            && crate::ambient::after(list, &bound)
-        {
-            self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+        if ![x, y, z].contains(&0) {
+            // The neutral probe replacement first: it runs even when the
+            // ambient passes' views were refused, and where it records, the
+            // estimate passes do not (the replacement stands in for the
+            // resolve's light whole). When it cannot record, the estimate's
+            // own views still stand.
+            let bound = self.ambient.take();
+            let boundless = self.ambient_boundless.take();
+            let mut ran = match self.ambient_neutral.take() {
+                Some(neutral) => crate::ambient::neutral_after(list, &neutral),
+                None => false,
+            };
+            if !ran && let Some(boundless) = boundless {
+                ran = crate::ambient::without_depth(list, &boundless);
+            }
+            if !ran
+                && let Some(bound) = bound
+                && crate::ambient::after(list, &bound)
+            {
+                ran = true;
+            }
+            if ran {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
         }
         #[cfg(feature = "diagnostics")]
         meshes.ran();
@@ -3550,14 +3579,31 @@ impl State {
     /// remapped into the heap's dynamic slots. Only the expected view kinds
     /// and base subresources can be used by the ambient passes.
     fn ambient_views(
-        &self,
+        &mut self,
         program: crate::ambient::Program,
         used: &[UsedResource],
         made: &[(u8, u32)],
     ) -> Option<crate::ambient::Bound> {
         match self.resolve_ambient_views(program, used, made) {
-            Ok(bound) => Some(bound),
-            Err(reason) => ambient_refused(program.role, &reason),
+            Ok((bound, neutral)) => {
+                self.ambient_neutral = neutral;
+                self.ambient_boundless = None;
+                Some(bound)
+            }
+            Err(refused) => {
+                let AmbientRefused {
+                    reason,
+                    neutral,
+                    boundless,
+                } = refused;
+                // The passes that may run without the refused view are kept
+                // before the refusal is logged: the log gives nothing, and
+                // the passes are the point of carrying them here.
+                self.ambient_neutral = neutral;
+                self.ambient_boundless = boundless;
+                ambient_refused(program.role, &reason)?;
+                None
+            }
         }
     }
 
@@ -3566,7 +3612,7 @@ impl State {
         program: crate::ambient::Program,
         used: &[UsedResource],
         made: &[(u8, u32)],
-    ) -> Result<crate::ambient::Bound, String> {
+    ) -> Result<(crate::ambient::Bound, Option<crate::ambient::Neutral>), AmbientRefused> {
         use crate::ambient::{Bound, Role, Texture};
         use crate::descriptor::host::{fits, srv_desc, uav_desc};
         use windows::Win32::Graphics::Dxgi::Common::*;
@@ -3633,7 +3679,11 @@ impl State {
                 _ => None,
             });
             if !layer.is_some_and(|l| program.layout.reflection_layers.contains(&l)) {
-                return Err(format!("reflection layer {layer:?} skipped"));
+                return Err(AmbientRefused {
+                    reason: format!("reflection layer {layer:?} skipped"),
+                    neutral: None,
+                    boundless: None,
+                });
             }
         }
         let slot = match program.role {
@@ -3642,9 +3692,18 @@ impl State {
             Role::Air => program.layout.air,
             Role::Specular => program.layout.specular,
         };
-        let (image, view_kind, desc) = entry(slot, ResourceType::Uav)?;
+        let (image, view_kind, desc) =
+            entry(slot, ResourceType::Uav).map_err(|reason| AmbientRefused {
+                reason,
+                neutral: None,
+                boundless: None,
+            })?;
         let View::Unordered(_, _, words) = view_kind else {
-            return Err("the image is not an unordered view".to_owned());
+            return Err(AmbientRefused {
+                reason: "the image is not an unordered view".to_owned(),
+                neutral: None,
+                boundless: None,
+            });
         };
         let expected = match program.role {
             Role::Resolve => DXGI_FORMAT_R32_UINT,
@@ -3653,12 +3712,16 @@ impl State {
         let mut view = words.as_ref().map(uav_desc);
         let fit = fits(&image.resource, view.as_mut().map(|v| &mut v.Format), true);
         if !fit || view.as_ref().map_or(desc.Format, |v| v.Format) != expected {
-            return Err(format!(
-                "image format: resource {} view {:?} fits {fit}, expected {}",
-                desc.Format.0,
-                view.as_ref().map(|v| v.Format.0),
-                expected.0
-            ));
+            return Err(AmbientRefused {
+                reason: format!(
+                    "image format: resource {} view {:?} fits {fit}, expected {}",
+                    desc.Format.0,
+                    view.as_ref().map(|v| v.Format.0),
+                    expected.0
+                ),
+                neutral: None,
+                boundless: None,
+            });
         }
         let volume = program.role == Role::Air;
         let shape_ok = if volume {
@@ -3686,11 +3749,20 @@ impl State {
                 })
         };
         if !shape_ok {
-            return Err(format!(
-                "image shape: dimension {} depth {}",
-                desc.Dimension.0, desc.DepthOrArraySize
-            ));
+            return Err(AmbientRefused {
+                reason: format!(
+                    "image shape: dimension {} depth {}",
+                    desc.Dimension.0, desc.DepthOrArraySize
+                ),
+                neutral: None,
+                boundless: None,
+            });
         }
+        // The neutral probe replacement is decided here, before the depth
+        // lookup: it has none, and runs even when that lookup fails.
+        let neutral = (program.role == Role::Resolve)
+            .then(|| crate::ambient::neutral_target(&image, desc.Width, desc.Height))
+            .flatten();
         // The resolve's depth: the layout's entry if it is a single-sample
         // depth view of the light's size, else the first other shader view
         // of the dispatch's tables that is (its tables also hold a stencil
@@ -3762,9 +3834,21 @@ impl State {
                     let Some((at, depth)) =
                         others.find_map(|at| depth_at(at).ok().map(|depth| (at, depth)))
                     else {
-                        return Err(format!(
-                            "no depth view among the dispatch's tables (preferred: {preferred_reason})"
-                        ));
+                        // The boundless reflection stand-in is decided
+                        // exactly here: a miss dispatch without the
+                        // picture's depth may still take the light around.
+                        let boundless = (program.role == Role::Specular)
+                            .then(|| {
+                                crate::ambient::boundless_target(&image, desc.Width, desc.Height)
+                            })
+                            .flatten();
+                        return Err(AmbientRefused {
+                            reason: format!(
+                                "no depth view among the dispatch's tables (preferred: {preferred_reason})"
+                            ),
+                            neutral,
+                            boundless,
+                        });
                     };
                     static SAID: std::sync::Once = std::sync::Once::new();
                     SAID.call_once(|| {
@@ -3793,16 +3877,25 @@ impl State {
         } else {
             (None, desc.Width, desc.Height)
         };
-        Ok(Bound {
-            role: program.role,
-            image,
-            depth,
-            size: [
-                u32::try_from(width).map_err(|_| format!("image width {width} exceeds u32"))?,
-                height,
-                u32::from(desc.DepthOrArraySize),
-            ],
-        })
+        let width = match u32::try_from(width) {
+            Ok(width) => width,
+            Err(_) => {
+                return Err(AmbientRefused {
+                    reason: format!("image width {width} exceeds u32"),
+                    neutral,
+                    boundless: None,
+                });
+            }
+        };
+        Ok((
+            Bound {
+                role: program.role,
+                image,
+                depth,
+                size: [width, height, u32::from(desc.DepthOrArraySize)],
+            },
+            neutral,
+        ))
     }
 
     /// Counts a dispatch that does not run; the next one of the list that
@@ -5389,6 +5482,18 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
 
 #[cfg(windows)]
 static AMBIENT_REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Why a dispatch's views were refused by
+/// [`State::resolve_ambient_views`]: the reason for the one-line log, and
+/// the passes that may still run without the view it lacked — the neutral
+/// probe light has none, and the boundless reflection stand-in is decided
+/// exactly when no depth was found.
+#[cfg(windows)]
+struct AmbientRefused {
+    reason: String,
+    neutral: Option<crate::ambient::Neutral>,
+    boundless: Option<crate::ambient::Boundless>,
+}
 
 #[cfg(windows)]
 /// Logs why the ambient pass could not take a dispatch's views, once per
@@ -9804,6 +9909,65 @@ float4 ps(V v) : SV_Target { return v.color; }
         assert_eq!(state.tlas_view_at(d, true), None);
     }
 
+    /// A title texture `width` by `height`, of `format`, with `flags`,
+    /// resident on the host before the test goes on.
+    fn title_texture(width: u64, height: u32, format: u32, flags: u32) -> crate::object::This {
+        #[repr(C)]
+        struct Desc {
+            dimension: u32,
+            alignment: u64,
+            width: u64,
+            height: u32,
+            depth_or_array_size: u16,
+            mip_levels: u16,
+            format: u32,
+            sample_count: u32,
+            sample_quality: u32,
+            layout: u32,
+            flags: u32,
+        }
+        const DEFAULT_HEAP: [u32; 5] = [1, 0, 0, 0, 0];
+        const RESOURCE_IID: crate::object::Iid = crate::object::guid(
+            0x696442be,
+            0xa72e,
+            0x4059,
+            [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+        );
+        let desc = Desc {
+            dimension: 3,
+            alignment: 0,
+            width,
+            height,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags,
+        };
+        let null: crate::object::This = std::ptr::null();
+        let mut object: crate::object::This = null;
+        // SAFETY: the descriptions are live for the call, and the object is
+        // waited for on the host before the test goes on.
+        let made = crate::resource::create_committed(
+            null,
+            DEFAULT_HEAP.as_ptr().cast(),
+            0,
+            (&raw const desc).cast(),
+            0,
+            null.cast(),
+            &RESOURCE_IID,
+            &mut object,
+        );
+        assert_eq!(made, 0, "create title texture");
+        let started = std::time::Instant::now();
+        while crate::resource::host_resource(object).is_none() {
+            assert!(started.elapsed().as_secs() < 5, "never resident");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        object
+    }
     /// The host device for `test` if it runs inline ray queries (DXR tier
     /// 1.1); a skip otherwise.
     fn ray_query_gpu(test: &str) -> Option<crate::testgpu::Gpu> {
@@ -10169,61 +10333,7 @@ float4 ps(V v) : SV_Target { return v.color; }
         };
         use crate::ambient::{Layout, Program, Role};
 
-        let make_tex = |width, height, format, flags| {
-            #[repr(C)]
-            struct Desc {
-                dimension: u32,
-                alignment: u64,
-                width: u64,
-                height: u32,
-                depth_or_array_size: u16,
-                mip_levels: u16,
-                format: u32,
-                sample_count: u32,
-                sample_quality: u32,
-                layout: u32,
-                flags: u32,
-            }
-            const DEFAULT_HEAP: [u32; 5] = [1, 0, 0, 0, 0];
-            const RESOURCE_IID: crate::object::Iid = crate::object::guid(
-                0x696442be,
-                0xa72e,
-                0x4059,
-                [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
-            );
-            let desc = Desc {
-                dimension: 3,
-                alignment: 0,
-                width,
-                height,
-                depth_or_array_size: 1,
-                mip_levels: 1,
-                format,
-                sample_count: 1,
-                sample_quality: 0,
-                layout: 0,
-                flags,
-            };
-            let null = std::ptr::null();
-            let mut object = null;
-            let made = crate::resource::create_committed(
-                null,
-                DEFAULT_HEAP.as_ptr().cast(),
-                0,
-                (&raw const desc).cast(),
-                0,
-                null.cast(),
-                &RESOURCE_IID,
-                &mut object,
-            );
-            assert_eq!(made, 0, "create title texture");
-            let started = std::time::Instant::now();
-            while crate::resource::host_resource(object).is_none() {
-                assert!(started.elapsed().as_secs() < 5, "never resident");
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            object
-        };
+        let make_tex = title_texture;
 
         // Light UAV (64x64 R32_UINT), non-depth preferred SRV (64x64 RGBA8),
         // wrong-size depth SRV (32x32 R32_FLOAT), and matching depth SRV (64x64 R32_FLOAT).
@@ -10340,6 +10450,110 @@ float4 ps(V v) : SV_Target { return v.color; }
         release(depth);
         release(small_depth);
         release(color);
+        release(light);
+    }
+
+    /// A reflection-miss dispatch whose tables hold the rays' image and no
+    /// picture depth decides the boundless reflection stand-in while its
+    /// views are refused: `ambient_boundless` is set exactly then, with the
+    /// image's own size, and the refusal is logged once as before.
+    #[test]
+    fn a_specular_dispatch_without_depth_decides_the_boundless_stand_in() {
+        let test = "draw::tests::a_specular_dispatch_without_depth_decides_the_boundless_stand_in";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        use crate::ambient::{Layout, Program, Role};
+
+        // The stand-in is decided through the process-wide configuration,
+        // which the suite runs one test at a time, so this test takes it
+        // over and gives the variables back at once.
+        // SAFETY: single-threaded tests.
+        unsafe {
+            std::env::set_var("XTP_AMBIENT_SPECULAR", "0.8");
+            std::env::set_var("XTP_AMBIENT_SPECULAR_BOUND", "1");
+        }
+        crate::ambient::configure(
+            Layout {
+                light: (1, 0),
+                depth: (1, 8),
+                radiance: (1, 0),
+                air: (1, 0),
+                specular: (1, 0),
+                specular_depth: (1, 8),
+                reflection_layers: &[],
+            },
+            &[],
+            None,
+        );
+        // SAFETY: single-threaded tests.
+        unsafe {
+            std::env::remove_var("XTP_AMBIENT_SPECULAR");
+            std::env::remove_var("XTP_AMBIENT_SPECULAR_BOUND");
+        }
+
+        // The rays' image only: a 64x64 R11G11B10 UAV, and no depth view.
+        let light = title_texture(64, 64, 26, 4);
+        let heap = TestHeap::views(16);
+        let title = crate::descriptor::heap(heap.0);
+        let host = title.host().expect("a host heap");
+
+        let uav_r11g11b10 = [26, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+        crate::descriptor::create_uav(
+            std::ptr::null(),
+            light,
+            std::ptr::null(),
+            &uav_r11g11b10,
+            title.start,
+        );
+
+        let entry = |kind, table_offset_dwords| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 1,
+        };
+        let used = [entry(ResourceType::Uav, 0)];
+
+        let list = TitleList::new();
+        let l = list.host();
+        let mut state = state(heap.0);
+        heaps(&mut state, l);
+        state.set_table(true, 1, title.start);
+        let made = state
+            .tables(l, &used, &[], true)
+            .expect("bind ambient table");
+
+        let program = Program {
+            role: Role::Specular,
+            layout: Layout {
+                light: (1, 0),
+                depth: (1, 8),
+                radiance: (1, 0),
+                air: (1, 0),
+                specular: (1, 0),
+                specular_depth: (1, 8),
+                reflection_layers: &[],
+            },
+        };
+
+        assert!(
+            state.ambient_views(program, &used, &made).is_none(),
+            "no depth view among the tables: the pass is refused"
+        );
+        let boundless = state
+            .ambient_boundless
+            .as_ref()
+            .expect("the boundless stand-in is decided without depth");
+        assert_eq!((boundless.width, boundless.height), (64, 64));
+        assert_eq!(boundless.image.handle.ptr, host.gpu_handle(0).ptr);
+
+        drop(list);
+        drop(heap);
         release(light);
     }
 

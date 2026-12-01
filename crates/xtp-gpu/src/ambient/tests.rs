@@ -37,7 +37,56 @@ fn cut_and_floor_settings() {
         (settings.cut, settings.floor, settings.min_light),
         (4.0_f32.ln(), 0.75, 0.12)
     );
-    assert!(!settings.runs(Role::Resolve));
+    // The estimate runs by default (the sibling's light estimate), and an
+    // explicit 0 or off turns it off.
+    assert!(settings.runs(Role::Resolve));
+    for text in ["0", "off"] {
+        assert!(
+            !settings_with(&[("XTP_AMBIENT", text)]).runs(Role::Resolve),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn fog_cap_defaults_to_one_and_only_an_explicit_zero_disables_it() {
+    assert_eq!(settings_with(&[]).air, 1.0);
+    assert_eq!(settings_with(&[("XTP_AMBIENT_AIR", " 1.5 ")]).air, 1.5);
+    assert_eq!(settings_with(&[("XTP_AMBIENT_AIR", "0")]).air, 0.0);
+    for text in ["", "-1", "NaN", "inf", "bad"] {
+        assert_eq!(
+            settings_with(&[("XTP_AMBIENT_AIR", text)]).air,
+            0.0,
+            "{text}"
+        );
+    }
+    // The cap runs in estimate mode alone, and only with a positive multiple.
+    let estimate = Settings {
+        mode: Mode::Estimate(0.8),
+        ..settings_with(&[])
+    };
+    assert!(estimate.runs(Role::Air));
+    assert!(
+        !Settings {
+            mode: Mode::Constant(0.3),
+            ..estimate
+        }
+        .runs(Role::Air)
+    );
+    assert!(
+        !Settings {
+            mode: Mode::Off,
+            ..estimate
+        }
+        .runs(Role::Air)
+    );
+    assert!(
+        !Settings {
+            air: 0.0,
+            ..estimate
+        }
+        .runs(Role::Air)
+    );
 }
 
 #[test]
@@ -426,6 +475,63 @@ fn gray(bits: u32) -> f32 {
     (bits & 511) as f32 * 2.0f32.powi((bits >> 27) as i32 - 24)
 }
 
+/// Packs RGB9E5 as the raise's `pack` does, for light the test seeds.
+fn pack9e5(c: [f32; 3]) -> u32 {
+    let top = c[0].max(c[1]).max(c[2]);
+    let mut e = (top.max(1e-9).log2().floor() as i32 + 16).clamp(0, 31);
+    let mut scale = 2.0f32.powi(24 - e);
+    if top * scale >= 511.5 {
+        e = (e + 1).min(31);
+        scale = 2.0f32.powi(24 - e);
+    }
+    let m: [u32; 3] = c.map(|v| ((v * scale + 0.5) as u32).min(511));
+    m[0] | (m[1] << 9) | (m[2] << 18) | ((e as u32) << 27)
+}
+
+#[test]
+fn raise_drops_probe_garbage_and_bounds_what_it_keeps() {
+    let Some(gpu) = testgpu::device("ambient raise scrub") else {
+        return;
+    };
+    let settings = Settings {
+        mode: Mode::Estimate(0.8),
+        ..settings_with(&[])
+    };
+    let passes = Passes::make(&gpu.device, settings).unwrap();
+    let scene = Scene::new(&gpu.device);
+    let list = gpu.new_list().unwrap();
+    scene.prepare(&list);
+    // A uniform estimate of 2.0: the resolve raises to 1.6 with level 0.8.
+    scene.clear_radiance(&list, 2.0, &[]);
+    assert!(passes.record(&list, settings, &scene.bound(Role::Radiance)));
+
+    // What the probes' memory leaves in place of the resolve's light: magenta
+    // (green far under red and blue) and the bluer violet kind are dropped, so
+    // the estimate stands alone; plain light above the estimate stays; blocks
+    // of other memory (all bits set: 65408 of each channel) are kept only up
+    // to `most` times the estimate.
+    let cases: [(&str, u32, f32); 4] = [
+        ("magenta", pack9e5([0.7, 0.05, 0.7]), 1.6),
+        ("violet", pack9e5([0.1, 0.1, 0.8]), 1.6),
+        ("blocks of memory", 0xffff_ffff, 6.4),
+        ("plain light", pack9e5([3.0, 3.0, 3.0]), 3.0),
+    ];
+    let mut reads = Vec::new();
+    for (_, word, _) in cases {
+        scene.clear_light(&list, word);
+        assert!(passes.record(&list, settings, &scene.bound(Role::Resolve)));
+        reads.push(Readback::copy(&gpu, &list, &scene.light));
+    }
+    list.close();
+    gpu.execute(&[&list]);
+    gpu.drain();
+
+    for ((name, _, want), read) in cases.into_iter().zip(&reads) {
+        let got = gray(read.word(64, 36, 0));
+        assert!((got - want).abs() < 0.02, "{name}: {got}, want {want}");
+    }
+}
+
 #[test]
 fn estimate_passes_use_radiance_and_bound_light() {
     let Some(gpu) = testgpu::device("ambient estimate") else {
@@ -732,6 +838,227 @@ fn min_light_lifts_dark_estimate_without_affecting_bright_scenes() {
 }
 
 #[test]
+fn once_and_chroma_scrub_are_asked_for_exactly() {
+    for text in [
+        None,
+        Some(""),
+        Some("0"),
+        Some(" 1 "),
+        Some("on"),
+        Some("true"),
+        Some("2"),
+    ] {
+        let settings = Settings::read(|name| match name {
+            "XTP_AMBIENT_ONCE" | "XTP_AMBIENT_CHROMA_SCRUB" => text.map(str::to_owned),
+            _ => None,
+        });
+        assert!(
+            !settings.once && !settings.chroma_scrub,
+            "{text:?} must not turn them on"
+        );
+    }
+    let settings = settings_with(&[("XTP_AMBIENT_ONCE", "1"), ("XTP_AMBIENT_CHROMA_SCRUB", "1")]);
+    assert!(settings.once && settings.chroma_scrub);
+    assert!(SOURCE.contains("float once;"));
+    assert!(SOURCE.contains("chroma_scrub != 0"));
+    assert!(SOURCE.contains("SHARES + (at.y * CX + at.x) * 25"));
+}
+
+#[test]
+fn chroma_scrub_drops_probe_colour_spikes_and_keeps_plain_light() {
+    let Some(gpu) = testgpu::device("ambient chroma scrub") else {
+        return;
+    };
+    let channel = |bits: u32, at: usize| {
+        [(bits & 511), ((bits >> 9) & 511), ((bits >> 18) & 511)][at] as f32
+            * 2.0f32.powi((bits >> 27) as i32 - 24)
+    };
+    let estimate = Settings {
+        mode: Mode::Estimate(0.8),
+        ..settings_with(&[])
+    };
+    let scrubbed = Settings {
+        chroma_scrub: true,
+        ..estimate
+    };
+    let plain = Passes::make(&gpu.device, estimate).unwrap();
+    let scrub = Passes::make(&gpu.device, scrubbed).unwrap();
+    let scene = Scene::new(&gpu.device);
+    let list = gpu.new_list().unwrap();
+    scene.prepare(&list);
+    // A uniform estimate of 2.0: the resolve raises to 1.6 with level 0.8.
+    scene.clear_radiance(&list, 2.0, &[]);
+    assert!(plain.record(&list, estimate, &scene.bound(Role::Radiance)));
+    assert!(scrub.record(&list, scrubbed, &scene.bound(Role::Radiance)));
+
+    // Acid-green and electric-cyan leftovers above the estimate keep their
+    // spiked channel without the scrub and stand at the estimate with it.
+    // Plain light twice the estimate is within the ratios both keep.
+    let cases: [(&str, u32, usize, f32, f32); 3] = [
+        ("acid green", pack9e5([0.3, 3.0, 0.3]), 1, 3.0, 1.6),
+        ("electric cyan", pack9e5([0.5, 2.0, 2.5]), 2, 2.5, 1.6),
+        ("plain light", pack9e5([2.0, 2.0, 2.0]), 0, 2.0, 2.0),
+    ];
+    let mut reads = Vec::new();
+    for (_, word, _, _, _) in cases {
+        scene.clear_light(&list, word);
+        assert!(plain.record(&list, estimate, &scene.bound(Role::Resolve)));
+        reads.push(Readback::copy(&gpu, &list, &scene.light));
+        scene.clear_light(&list, word);
+        assert!(scrub.record(&list, scrubbed, &scene.bound(Role::Resolve)));
+        reads.push(Readback::copy(&gpu, &list, &scene.light));
+    }
+    list.close();
+    gpu.execute(&[&list]);
+    gpu.drain();
+
+    for ((name, _, at, without, _), read) in cases.iter().zip(reads.as_chunks::<2>().0) {
+        let got = channel(read[0].word(64, 36, 0), *at);
+        assert!(
+            (got - without).abs() < 0.02,
+            "{name} without the scrub: {got}, want {without}"
+        );
+    }
+    for ((name, _, at, _, with), read) in cases.iter().zip(reads.as_chunks::<2>().0) {
+        let got = channel(read[1].word(64, 36, 0), *at);
+        assert!(
+            (got - with).abs() < 0.02,
+            "{name} with the scrub: {got}, want {with}"
+        );
+    }
+}
+
+#[test]
+fn once_counts_only_the_light_the_title_left() {
+    let Some(gpu) = testgpu::device("ambient once") else {
+        return;
+    };
+    let estimate = Settings {
+        mode: Mode::Estimate(1.0),
+        ..settings_with(&[])
+    };
+    let once = Settings {
+        once: true,
+        ..estimate
+    };
+    let plain = Passes::make(&gpu.device, estimate).unwrap();
+    let counted = Passes::make(&gpu.device, once).unwrap();
+    let scene = Scene::new(&gpu.device);
+    let list = gpu.new_list().unwrap();
+    scene.prepare(&list);
+    scene.clear_radiance(&list, 1.0, &[]);
+    assert!(plain.record(&list, estimate, &scene.bound(Role::Radiance)));
+    assert!(counted.record(&list, once, &scene.bound(Role::Radiance)));
+
+    // The first resolve raises both to the estimate: the radiance is all the
+    // title's own (the light was cleared), so the shares say so.
+    let first_plain = scene.resolve_light(&gpu, &list, &plain, estimate);
+    let first_once = scene.resolve_light(&gpu, &list, &counted, once);
+
+    // The same light a second time: without `once` the keep counts it all
+    // again (the stand-in's own light coming back), with `once` only by the
+    // share the raise noted, which the first raise left at nothing.
+    scene.clear_radiance(&list, 1.0, &[]);
+    assert!(plain.record(&list, estimate, &scene.bound(Role::Radiance)));
+    assert!(counted.record(&list, once, &scene.bound(Role::Radiance)));
+    let again_plain = scene.resolve_light(&gpu, &list, &plain, estimate);
+    let again_once = scene.resolve_light(&gpu, &list, &counted, once);
+    list.close();
+    gpu.execute(&[&list]);
+    gpu.drain();
+
+    for (name, read) in [("first plain", &first_plain), ("first once", &first_once)] {
+        let got = gray(read.word(64, 36, 0));
+        assert!((got - 1.0).abs() < 0.05, "{name}: {got}, want 1.0");
+    }
+    // At this scene's 2 texels a cell (a real frame has 20), only 4 of the
+    // 25 share places a keep reads round-trip through the raise, so the
+    // counted keep loses those four and keeps the rest: less light, not none.
+    let without = gray(again_plain.word(64, 36, 0));
+    let with = gray(again_once.word(64, 36, 0));
+    assert!(
+        without > 0.95,
+        "without once: {without}, want the estimate again"
+    );
+    assert!(
+        with < 0.95 && with < without,
+        "with once: {with}, want the stand-in's own light counted down under {without}"
+    );
+}
+
+#[test]
+fn neutral_probe_settings() {
+    for text in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("-1"),
+        Some("NaN"),
+        Some("inf"),
+        Some("bad"),
+        Some("constant:0.3"),
+    ] {
+        let settings = Settings::read(|name| {
+            (name == "XTP_PROBE_NEUTRAL").then(|| text.unwrap_or_default().to_owned())
+        });
+        assert_eq!(settings.neutral, None, "{text:?}");
+    }
+    assert_eq!(
+        settings_with(&[("XTP_PROBE_NEUTRAL", " 0.3 ")]).neutral,
+        Some(0.3)
+    );
+    // Capped at 2.
+    assert_eq!(
+        settings_with(&[("XTP_PROBE_NEUTRAL", "100")]).neutral,
+        Some(2.0)
+    );
+}
+
+#[test]
+fn neutral_probe_replaces_the_light_within_its_size() {
+    let Some(gpu) = testgpu::device("ambient neutral") else {
+        return;
+    };
+    let scene = Scene::new(&gpu.device);
+    let list = gpu.new_list().unwrap();
+    scene.prepare(&list);
+    scene.clear_light(&list, 0xdead_beef);
+    let neutral = Neutral {
+        image: Texture {
+            handle: scene.gpu_at(LIGHT),
+            resource: scene.light.clone(),
+        },
+        width: 7,
+        height: 1,
+        level: 0.3,
+    };
+    assert!(neutral_after(&list, &neutral));
+    let read = Readback::copy(&gpu, &list, &scene.light);
+    list.close();
+    gpu.execute(&[&list]);
+    gpu.drain();
+
+    let rgb = |word: u32| {
+        let scale = 2.0f32.powi((word >> 27) as i32 - 24);
+        [word & 511, (word >> 9) & 511, (word >> 18) & 511].map(|m| m as f32 * scale)
+    };
+    for x in 0..7 {
+        let channels = rgb(read.word(x, 0, 0));
+        for (got, want) in channels.into_iter().zip([0.3, 0.294, 0.282]) {
+            assert!(
+                (got - want).abs() < 0.002,
+                "x {x}: {channels:?}, want {want}"
+            );
+        }
+    }
+    assert_eq!(
+        read.word(7, 0, 0),
+        0xdead_beef,
+        "texels past the declared size stay as they were"
+    );
+}
+
+#[test]
 fn specular_settings_and_sky_cap() {
     assert_eq!(settings_with(&[]).specular, None);
     assert_eq!(
@@ -746,7 +1073,12 @@ fn specular_settings_and_sky_cap() {
     assert_eq!(clamped.specular, Some((0.5, 1.0)));
     assert!(clamped.runs(Role::Radiance));
     assert!(clamped.runs(Role::Specular));
-    assert!(!clamped.runs(Role::Resolve));
+    // The estimate runs by default; an explicit 0 keeps it off all the same.
+    assert!(clamped.runs(Role::Resolve));
+    assert!(
+        !settings_with(&[("XTP_AMBIENT", "0"), ("XTP_AMBIENT_SPECULAR", "0.5, 2.0"),])
+            .runs(Role::Resolve)
+    );
 
     let Some(gpu) = testgpu::device("ambient specular") else {
         return;
@@ -778,4 +1110,149 @@ fn specular_settings_and_sky_cap() {
 
     // R11_FLOAT value of 1.0 has exponent 15 and mantissa 0.
     assert_eq!(out.word(16, 16, 0) & 0x7ff, 15 << 6);
+}
+
+#[test]
+fn specular_bound_is_asked_for_exactly() {
+    assert!(!settings_with(&[]).specular_bound);
+    for text in ["", "0", "on", "true"] {
+        assert!(
+            !settings_with(&[("XTP_AMBIENT_SPECULAR_BOUND", text)]).specular_bound,
+            "{text}"
+        );
+    }
+    assert!(settings_with(&[("XTP_AMBIENT_SPECULAR_BOUND", "1")]).specular_bound);
+}
+
+#[test]
+fn without_depth_records_nothing_without_the_share_or_the_pass() {
+    let Some(gpu) = testgpu::device("ambient boundless settings") else {
+        return;
+    };
+    let scene = Scene::new(&gpu.device);
+    let list = gpu.new_list().unwrap();
+    scene.prepare(&list);
+    scene.clear_radiance(&list, 2.0, &[]);
+    let boundless = Boundless {
+        image: Texture {
+            handle: scene.gpu_at(SPECULAR),
+            resource: scene.specular.clone(),
+        },
+        width: WIDTH,
+        height: HEIGHT,
+    };
+    // Without the share, the stand-in records nothing.
+    assert!(
+        !Passes::make(&gpu.device, settings_with(&[]))
+            .unwrap()
+            .record_boundless(&list, settings_with(&[]), &boundless)
+    );
+    // With the share but without the bound asked for, the pass is not built.
+    let share = settings_with(&[("XTP_AMBIENT_SPECULAR", "0.8")]);
+    assert!(
+        !Passes::make(&gpu.device, share)
+            .unwrap()
+            .record_boundless(&list, share, &boundless)
+    );
+    list.close();
+    gpu.execute(&[&list]);
+    gpu.drain();
+}
+
+#[test]
+fn without_depth_puts_the_light_around_in_the_rays_image() {
+    let Some(gpu) = testgpu::device("ambient boundless light") else {
+        return;
+    };
+    let settings = settings_with(&[
+        ("XTP_AMBIENT", "0.8"),
+        ("XTP_AMBIENT_SPECULAR", "0.8"),
+        ("XTP_AMBIENT_SPECULAR_BOUND", "1"),
+    ]);
+    let passes = Passes::make(&gpu.device, settings).unwrap();
+    let scene = Scene::new(&gpu.device);
+    let list = gpu.new_list().unwrap();
+    scene.prepare(&list);
+    // One estimate keeps the frame's light: a uniform radiance of 2.0. The
+    // statics are reset so the test does not depend on the order of the
+    // others (the whole suite runs one test at a time).
+    KEPT.store(false, std::sync::atomic::Ordering::Relaxed);
+    GATHERED.store(false, std::sync::atomic::Ordering::Relaxed);
+    scene.clear_radiance(&list, 2.0, &[]);
+    assert!(passes.record(&list, settings, &scene.bound(Role::Radiance)));
+    // The estimate the resolve would give of the same cells, to compare the
+    // stand-in with (the slow mean after one record is the raise's business,
+    // not this test's arithmetic).
+    scene.clear_light(&list, 0);
+    assert!(passes.record(&list, settings, &scene.bound(Role::Resolve)));
+    let estimate = Readback::copy(&gpu, &list, &scene.light);
+    // The stand-in runs before any point was gathered, as on the first
+    // frames of a run.
+    GATHERED.store(false, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: the heap is bound and the specular reflection texture is a live UAV.
+    unsafe {
+        list.list.ResourceBarrier(&[uav_barrier()]);
+        list.list.ClearUnorderedAccessViewFloat(
+            scene.gpu_at(SPECULAR),
+            scene.cpu_at(&scene.cpu, SPECULAR),
+            &scene.specular,
+            &[0.0; 4],
+            &[],
+        );
+    }
+    let boundless = Boundless {
+        image: Texture {
+            handle: scene.gpu_at(SPECULAR),
+            resource: scene.specular.clone(),
+        },
+        // The scene's rays' image is half the light's size on each axis.
+        width: WIDTH / 2,
+        height: HEIGHT / 2,
+    };
+    assert!(passes.record_boundless(&list, settings, &boundless));
+    let out = Readback::copy(&gpu, &list, &scene.specular);
+    list.close();
+    gpu.execute(&[&list]);
+    gpu.drain();
+
+    // The same share of the same slow mean, in the rays' image. The rays'
+    // image is R11G11B10: its red channel is a 6-bit mantissa with an
+    // implicit leading one, exponent bias 15.
+    let r11 = |bits: u32| {
+        let field = bits & 0x7FF;
+        ((64 + (field & 63)) as f32 / 64.0) * 2f32.powi((field >> 6) as i32 - 15)
+    };
+    for (x, y) in [(0, 0), (32, 18), (63, 35)] {
+        let want = gray(estimate.word(x, y, 0));
+        assert!(want > 0.0, "{x},{y}: no estimate to compare with");
+        let got = r11(out.word(x, y, 0));
+        assert!(
+            (got - want).abs() < 0.05,
+            "{x},{y}: {got}, want the estimate {want}"
+        );
+    }
+}
+
+#[test]
+fn ambient_defaults_to_the_light_estimate_and_only_an_explicit_zero_turns_it_off() {
+    let default = settings_with(&[]);
+    assert!(matches!(default.mode, Mode::Estimate(0.8)));
+    assert!(default.runs(Role::Resolve));
+    for text in ["0", "off", " 0 "] {
+        assert!(
+            !settings_with(&[("XTP_AMBIENT", text)]).runs(Role::Resolve),
+            "{text}"
+        );
+    }
+    assert!(matches!(
+        settings_with(&[("XTP_AMBIENT", " 1 ")]).mode,
+        Mode::Estimate(1.0)
+    ));
+    assert!(matches!(
+        settings_with(&[("XTP_AMBIENT", "constant:0.3")]).mode,
+        Mode::Constant(0.3)
+    ));
+    // An invalid value still leaves the title's output as it is, as before;
+    // the default is for the variable absent alone.
+    assert!(!settings_with(&[("XTP_AMBIENT", "bad")]).runs(Role::Resolve));
 }

@@ -182,17 +182,20 @@ pub(crate) fn plain(format: u32) -> Option<DXGI_FORMAT> {
 
 static COMPOSITOR: Mutex<Option<Compositor>> = Mutex::new(None);
 
-/// Parses `XTP_SHADOW_LIFT` (`0.0..=6.0`, off when unset or non-positive).
+/// Parses `XTP_SHADOW_LIFT`: a display-space lift of dark pixels
+/// (`0.0..=0.3`; off when unset, invalid or negative).
 fn parse_shadow_lift(val: &str) -> f32 {
     val.trim()
         .parse::<f32>()
         .ok()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .map_or(0.0, |v| v.clamp(0.0, 6.0))
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 0.3)
 }
 
-/// Optional post-tonemap shadow lift for plane 0 (`XTP_SHADOW_LIFT`, read
-/// once). Leaves scene auto-exposure and UI overlay planes untouched.
+/// Optional display-space lift of dark scene pixels for plane 0
+/// (`XTP_SHADOW_LIFT`, read once), applied before the interface plane is
+/// blended over. Leaves scene auto-exposure and UI overlay planes untouched.
 fn shadow_lift() -> f32 {
     static LIFT: OnceLock<f32> = OnceLock::new();
     *LIFT.get_or_init(|| {
@@ -223,11 +226,11 @@ void vs(uint id : SV_VertexID, out float4 position : SV_Position, out float2 uv 
 [RootSignature(RS)]
 float4 ps(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float4 c = plane.Sample(linear_clamp, uv);
-    if (shadow_lift > 0.0) {
-        float l = dot(c.rgb, float3(0.2126, 0.7152, 0.0722));
-        float boost = 1.0 + shadow_lift * pow(1.0 - saturate(l), 3.0);
-        c.rgb = saturate(c.rgb * boost);
-    }
+    // Brighten the darkest pixels, before the interface is blended over.
+    // Preserves bright and saturated highlights: past a channel of 0.5 the
+    // lift is nothing.
+    float dark = saturate(1.0 - 2.0 * max(c.r, max(c.g, c.b)));
+    c.rgb += shadow_lift * dark * dark;
     return c;
 }
 "#;
@@ -703,8 +706,9 @@ mod tests {
         assert_eq!(parse_shadow_lift("-1"), 0.0);
         assert_eq!(parse_shadow_lift("nan"), 0.0);
         assert_eq!(parse_shadow_lift("inf"), 0.0);
-        assert_eq!(parse_shadow_lift("0.8"), 0.8);
-        assert_eq!(parse_shadow_lift("10.0"), 6.0);
+        assert_eq!(parse_shadow_lift("0.03"), 0.03);
+        assert_eq!(parse_shadow_lift("0.8"), 0.3);
+        assert_eq!(parse_shadow_lift("10.0"), 0.3);
     }
 
     #[test]
@@ -761,11 +765,12 @@ mod tests {
 
         let mut compositor = Compositor::new(host).unwrap();
         let image = compositor
-            .compose_with_lift(host, &[scene, ui], 0.8)
+            .compose_with_lift(host, &[scene, ui], 0.3)
             .unwrap();
         let texels = crate::resource::tests_support::read_back(host, &image, 0x4);
         let at = |x: usize, y: usize| &texels[y * 256 + x * 4..][..4];
-        // Scene pixel outside the overlay: 0.25 * (1 + 0.8 * 0.75^3) ~= 0.334 (~85/255).
+        // Scene pixel outside the overlay: 0.25 + 0.3 * (1 - 2*0.25)^2 = 0.325
+        // (~83/255), lifted; bright pixels (a channel at 0.5 or more) are not.
         assert!(at(6, 6)[0] > 75 && at(6, 6)[1] > 75, "{:?}", at(6, 6));
         // Opaque overlay pixel: keeps exact 0.25 red (~64/255), unlifted.
         assert!(
