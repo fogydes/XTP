@@ -119,6 +119,8 @@ mod mask_tests;
 mod mesh_tests;
 #[cfg(all(test, windows))]
 mod meshidx_tests;
+#[cfg(all(test, windows))]
+mod permlane_tests;
 // IR to DXIL, one file per encoding or concern: which backlog item of
 // docs/analysis/shader.md edits which file is at the top of `lower/mod.rs`.
 pub(crate) mod lower;
@@ -641,9 +643,9 @@ pub struct UserData {
 /// `stride_table`: the host binds a runtime stride table ([`StrideEntry`],
 /// `t0` in [`STRIDE_SPACE`]) to every shader that reads one and keeps it
 /// for its view heaps, so a buffer read by element without a stride known
-/// here translates (`xtp-gpu`'s `XTP_STRIDE_TABLE=1`). Without it such a
-/// program is refused, as before: a host that does not declare the table
-/// would refuse its pipeline instead.
+/// here translates (`xtp-gpu`'s `XTP_STRIDE_TABLE`, on by default; `0`
+/// turns it off). Without it such a program is refused, as before: a host
+/// that does not declare the table would refuse its pipeline instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Target {
     pub lanes_min: u32,

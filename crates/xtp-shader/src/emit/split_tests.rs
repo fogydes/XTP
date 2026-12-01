@@ -982,28 +982,137 @@ fn masked_whole_wave_sum_straddles_the_halves() {
     });
 }
 
-/// A whole-wave section crosses the halves only in a group of exactly one
-/// console wave: with a partial upper half, or none, it still stops.
+/// Whole-wave sections in partial wave64 groups (fewer than 64 threads) on
+/// 32-lane hosts: groups of 32 threads or fewer run in one host wave with no
+/// exchange barrier (so identity-sensitive operations like And, Min and signed
+/// Max do not combine with a stand-in 0), and groups of 33..63 threads
+/// exchange between the full lower half and the partial upper half.
 #[test]
-fn whole_wave_sections_in_partial_groups_still_stop() {
-    let nvidia = super::Target {
-        lanes_min: 32,
-        lanes_max: 32,
-        stride_table: false,
-    };
-    let mut body = reduction_scan(37, 0x80);
-    body.push(0x7E04_020A); // v_mov_b32 v2, s10
-    assert!(emit_for(&program(&body, 64), nvidia).is_ok());
-    for threads in [48, 32] {
-        assert_eq!(
-            emit_for(&program(&body, threads), nvidia),
-            Err(crate::ShaderError::Unsupported {
-                offset: 0,
-                what: "a whole-wave section of a wave64 on a host without 64-lane waves",
-            }),
-            "{threads} threads"
+fn whole_wave_sections_in_partial_groups_translate_and_validate() {
+    let nvidia = HOSTS[0];
+    for (label, opcode, ident) in [
+        ("v_add_nc_u32", 37, 0x80),
+        ("v_and_b32", 27, 0xC1),
+        ("v_min_u32", 19, 0xC1),
+        ("v_max_u32", 20, 0x80),
+        ("v_or_b32", 28, 0x80),
+        ("v_max_i32", 18, 0xFF),
+    ] {
+        let mut body = if opcode == 18 {
+            signed_max_scan()
+        } else {
+            reduction_scan(opcode, ident)
+        };
+        body.push(0x7E04_020A); // v_mov_b32 v2, s10
+        for threads in [16u32, 32, 48, 64] {
+            let p = program(&body, threads);
+            translates_everywhere(&format!("{label} {threads} threads"), &p);
+            let cs = emit_for(&p, nvidia).unwrap();
+            assert_eq!(wave_size(&cs.dxil), Some(32), "{label} {threads}");
+            let summary = super::last_module_summary();
+            if threads <= 32 {
+                assert!(
+                    !summary.contains("barrier"),
+                    "{label} {threads} threads exchange nothing: {summary}"
+                );
+            } else {
+                assert!(
+                    summary.contains("barrier"),
+                    "{label} {threads} threads must exchange across halves: {summary}"
+                );
+            }
+        }
+    }
+    // Inclusive prefix sum in partial groups too.
+    let prefix = [
+        0xBE80_25C1, // s_or_saveexec_b64 s[0:1], -1
+        0xD501_0001,
+        0x0002_0080, // v_cndmask_b32 v1, 0, v0, s[0:1]
+        0x4A02_02FA,
+        0xFF01_1101,
+        0x4A02_02FA,
+        0xFF01_1201,
+        0x4A02_02FA,
+        0xFF01_1401,
+        0x4A02_02FA,
+        0xFF01_1801,
+        0xD778_0002,
+        0x0305_8301,
+        0x7E06_0280,
+        0x7E06_02FA,
+        0xAF00_E402,
+        0x4A02_0701,
+        0xD760_0009,
+        0x0001_3F01,
+        0xBEFE_0380,
+        0xBEFF_03C1,
+        0x4A02_0209,
+        0xBEFE_0400,
+        0x7E04_0301,
+    ];
+    for threads in [16u32, 32, 48] {
+        translates_everywhere(
+            &format!("prefix {threads} threads"),
+            &program(&prefix, threads),
         );
     }
+}
+
+/// [`whole_wave_sections_in_partial_groups_translate_and_validate`] on the
+/// hardware: groups of 16, 32 and 48 threads, with operations whose identity
+/// is not 0.
+#[test]
+#[ignore = "hardware: 32- or 64-lane waves (see hardware())"]
+fn whole_wave_sections_in_partial_groups_match_the_console() {
+    for threads in [16u32, 32, 48] {
+        let sum = threads * (threads - 1) / 2;
+        let or = (0..threads).fold(0, |a, b| a | b);
+        for (label, opcode, ident, want) in [
+            ("v_add_nc_u32", 37, 0x80, sum),
+            ("v_max_u32", 20, 0x80, threads - 1),
+            ("v_min_u32", 19, 0xC1, 0),
+            ("v_or_b32", 28, 0x80, or),
+        ] {
+            let mut body = reduction_scan(opcode, ident);
+            body.push(0x7E04_020A); // v_mov_b32 v2, s10
+            console_flow_case(&format!("{label} {threads}"), &body, threads, |_| want);
+        }
+        // The And of `t | 0x100` is 0x100: an And with a missing upper
+        // half's 0 would give 0. (v0 stays the lane's id: the store's
+        // address.)
+        let mut and = vec![
+            0x3808_00FF,
+            0x0000_0100, // v_or_b32 v4, 0x100, v0
+        ];
+        and.extend(of_v4(reduction_scan(27, 0xC1)));
+        and.push(0x7E04_020A); // v_mov_b32 v2, s10
+        console_flow_case(&format!("v_and_b32 {threads}"), &and, threads, |_| 0x100);
+        // The signed Max of `t | 0x80000000` (all negative): a Max with 0
+        // would give 0.
+        let mut max = vec![
+            0x3808_00FF,
+            0x8000_0000, // v_or_b32 v4, 0x80000000, v0
+        ];
+        max.extend(of_v4(signed_max_scan()));
+        max.push(0x7E04_020A); // v_mov_b32 v2, s10
+        console_flow_case(&format!("v_max_i32 {threads}"), &max, threads, |_| {
+            0x8000_0000 | (threads - 1)
+        });
+    }
+}
+
+/// [`reduction_scan`] of `v_max_i32`, whose identity is the literal
+/// 0x80000000.
+fn signed_max_scan() -> Vec<u32> {
+    reduction_scan_of(18, 0xFF, Some(0x8000_0000))
+}
+
+/// A [`reduction_scan`] over v4 in place of v0: its `v_cndmask_b32`'s
+/// second source (VOP3 bits 9 to 17, 0x100 + VGPR).
+fn of_v4(mut scan: Vec<u32>) -> Vec<u32> {
+    assert_eq!(scan[2] & 0x0003_FE00, 0x0002_0000, "v_cndmask_b32 of v0");
+    scan[2] += 4 << 9;
+    scan
 }
 
 /// One console wave whose LDS write and read sit in different exec-masked

@@ -114,6 +114,10 @@ pub(crate) enum Shape {
 pub(crate) struct Section {
     pub end: usize,
     pub shapes: HashMap<Value, Shape>,
+    /// What a `v_readlane_b32` of one lane takes, later in the block, from a
+    /// VGPR the section leaves (by the scalar it writes): the last lanes of
+    /// a reduction hold it before the first do.
+    pub reads: HashMap<Value, Shape>,
 }
 
 /// Every whole-wave section of `block`, by start index.
@@ -193,8 +197,31 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
             .wave64
             .then(|| inst.write(Reg::S(saved_code(inst) + 1)))
             .flatten();
-        let shapes = simulate(body, wave, (saved, saved_high), &constants);
-        out.insert(i, Section { end, shapes });
+        let (vec, uni) = simulate(body, wave, (saved, saved_high), &constants);
+        let mut reads = HashMap::new();
+        for later in insts[end + 1..]
+            .iter()
+            .filter(|i| i.name() == "v_readlane_b32")
+        {
+            if let Fields::Valu(v) = &later.fields
+                && let (
+                    Some(Operand::Scalar { code, .. }),
+                    Some(Operand::Vector { reg, .. }),
+                    Some(lane),
+                ) = (v.dst, v.src.first(), v.src.get(1))
+                && let Some(left) = later.read(Reg::V(*reg)).and_then(|x| vec.get(&x))
+                && let Some(w) = later.write(Reg::S(code))
+                && let Some(l) = lane_number(lane)
+                && let Some(&sym) = left.get(l as usize)
+                // A lane's own pre-section value stays a regular lane read.
+                && !matches!(sym, Sym::Lane(..))
+                && let Some(shape) = single(sym, wave)
+            {
+                reads.insert(w, shape);
+            }
+        }
+        let shapes = shapes(vec, uni, wave);
+        out.insert(i, Section { end, shapes, reads });
         i = end + 1;
     }
     out
@@ -280,12 +307,24 @@ fn combine(op: Op, a: Sym, b: Sym) -> Sym {
     }
 }
 
+/// The lane a `v_readlane_b32` names.
+fn lane_number(op: &Operand) -> Option<u32> {
+    match *op {
+        Operand::Const(c) => crate::resource::inline(c),
+        Operand::Literal(x) => Some(x),
+        _ => None,
+    }
+}
+
+/// The lanes' values of the VGPRs the section writes, and its scalars.
+type Left = (HashMap<Value, Vec<Sym>>, HashMap<Value, Sym>);
+
 fn simulate(
     insts: &[Inst],
     wave: u32,
     saved: (Value, Option<Value>),
     constants: &HashMap<Value, u32>,
-) -> HashMap<Value, Shape> {
+) -> Left {
     let all = if wave == 64 {
         u64::MAX
     } else {
@@ -306,7 +345,7 @@ fn simulate(
                 .then(|| constant(inst))
                 .flatten();
             let Some(k) = lo else {
-                return shapes(vec, uni, wave);
+                return (vec, uni);
             };
             exec = if name == "s_mov_b64" {
                 k
@@ -321,7 +360,7 @@ fn simulate(
                 .then(|| constant(inst))
                 .flatten()
             else {
-                return shapes(vec, uni, wave);
+                return (vec, uni);
             };
             exec = exec & 0xFFFF_FFFF | k << 32;
             continue;
@@ -442,11 +481,7 @@ fn simulate(
             else {
                 continue;
             };
-            let l = match *lane {
-                Operand::Const(c) => crate::resource::inline(c),
-                Operand::Literal(x) => Some(x),
-                _ => None,
-            };
+            let l = lane_number(lane);
             let x = lanes(src, &vec, &uni);
             if let Some(w) = inst.write(Reg::S(code)) {
                 let s = l
@@ -618,7 +653,7 @@ fn simulate(
             .collect();
         vec.insert(dst, merged);
     }
-    shapes(vec, uni, wave)
+    (vec, uni)
 }
 
 fn constant(inst: &Inst) -> Option<u64> {
@@ -670,6 +705,28 @@ fn count_terms(lo: Sym, hi: Sym, constants: &HashMap<Value, u32>) -> Option<(Val
     }
 }
 
+/// The shape of a single scalar or one lane's symbolic value.
+fn single(s: Sym, wave: u32) -> Option<Shape> {
+    let all = if wave == 64 {
+        u64::MAX
+    } else {
+        u64::from(u32::MAX)
+    };
+    match s {
+        Sym::CountHi { mask, lanes } if lanes == all => Some(Shape::CountHi(mask)),
+        Sym::K(k) => Some(Shape::K(k)),
+        Sym::Uni(x) => Some(Shape::Value(x)),
+        Sym::Red {
+            op: Some(op),
+            src,
+            mask,
+            ident,
+            lanes,
+        } if lanes == all => Some(Shape::Active(op, src, mask, ident)),
+        _ => None,
+    }
+}
+
 /// The shape of each value, where every lane agrees on one.
 fn shapes(
     vec: HashMap<Value, Vec<Sym>>,
@@ -682,21 +739,8 @@ fn shapes(
         u64::from(u32::MAX)
     };
     let mut out = HashMap::new();
-    let single = |s: Sym| match s {
-        Sym::CountHi { mask, lanes } if lanes == all => Some(Shape::CountHi(mask)),
-        Sym::K(k) => Some(Shape::K(k)),
-        Sym::Uni(x) => Some(Shape::Value(x)),
-        Sym::Red {
-            op: Some(op),
-            src,
-            mask,
-            ident,
-            lanes,
-        } if lanes == all => Some(Shape::Active(op, src, mask, ident)),
-        _ => None,
-    };
     for (v, s) in uni {
-        if let Some(sh) = single(s) {
+        if let Some(sh) = single(s, wave) {
             out.insert(v, sh);
         }
     }

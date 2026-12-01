@@ -169,11 +169,32 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let name = inst.name();
-        if self.x.res.waterfall.compares.contains(&(b, i)) {
+        if self.x.res.waterfall.compares.contains(&(b, i))
+            || self.value_waterfall.compares.contains(&(b, i))
+        {
             // The first lane's dwords of a waterfall loop are each lane's
-            // own (see `resource::Waterfall`).
+            // own (see `resource::Waterfall` and `mesh::ValueWaterfall`).
             self.lane(inst, Some(true));
             return Ok(());
+        }
+        // One lane of a VGPR a whole-wave section left.
+        if name == "v_readlane_b32"
+            && let Some(&(_, w)) = inst.writes.first()
+        {
+            if let Some(&src) = self.value_waterfall.reductions.get(&w) {
+                let x = self.i32_of(src)?;
+                self.vals.insert(w, Val::I32(x));
+                return Ok(());
+            }
+            if let Some(sh) = self.sections.get(&b).and_then(|s| {
+                s.iter()
+                    .filter(|s| s.1.end < i)
+                    .find_map(|s| s.1.reads.get(&w).copied())
+            }) {
+                let x = self.shape(sh)?;
+                self.vals.insert(w, Val::I32(x));
+                return Ok(());
+            }
         }
         if let Some(rest) = name.strip_prefix("v_cmp_").or(name.strip_prefix("v_cmpx_")) {
             let r = if v.dpp.is_some() {
@@ -737,32 +758,93 @@ impl<'a> Lower<'a> {
                 }
                 Ok(())
             }
-            "v_permlanex16_b32"
-                if self.s.m.paired_lanes() && (guard.is_none() || v.opsel & 1 != 0) =>
-            {
-                // The 16 selector nibbles index the opposite row of this
-                // 32-lane half. Every source is live under full EXEC or FI.
-                let (x, sel0, sel1) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+            "v_permlane16_b32" | "v_permlanex16_b32" => {
+                // RDNA2 ISA 12.12: each nibble of {src2, src1} selects a lane
+                // in this row of 16, or the other row of the same 32-lane half.
+                // OP_SEL[0:1] are fetch-inactive and bound-control, not half selects.
+                if v.abs != 0
+                    || v.neg != 0
+                    || v.clamp
+                    || v.omod != 0
+                    || v.sdwa.is_some()
+                    || v.dpp.is_some()
+                    || v.opsel & !3 != 0
+                {
+                    return Err("permlane input modifiers");
+                }
+                self.cross_lane(false)?;
+                let fetch_inactive = v.opsel & 1 != 0;
+                if fetch_inactive
+                    && !self.console_cf
+                    && !super::lanes::all_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
+                {
+                    // DXIL cannot read the last VGPR value of a host invocation
+                    // that left through a lane branch. Console flow keeps every
+                    // lane of the wave here under an EXEC guard.
+                    return Err(if self.console_flow_runs() && !self.x.per_lane_only {
+                        super::CONSOLE_FLOW
+                    } else {
+                        "a permlane fetch from lanes outside the host branch"
+                    });
+                }
+                let (x, lo, hi) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let lane = self.lane_index();
-                let (seven, eight, fifteen, sixteen, two, zero) = (
+                let (k7, k8, k15, k16, k31, k32, k4, one, zero) = (
                     self.s.m.i32(7),
                     self.s.m.i32(8),
                     self.s.m.i32(15),
                     self.s.m.i32(16),
-                    self.s.m.i32(2),
+                    self.s.m.i32(31),
+                    self.s.m.i32(32),
+                    self.s.m.i32(4),
+                    self.s.m.i32(1),
                     self.s.m.i32(0),
                 );
-                let word = self.s.m.bin(c, Bin::And, lane, eight);
-                let low = self.s.m.cmp(c, pred::EQ, word, zero);
-                let sel = self.s.m.select(c, low, sel0, sel1);
-                let nibble = self.s.m.bin(c, Bin::And, lane, seven);
-                let shift = self.s.m.bin(c, Bin::Shl, nibble, two);
-                let pick = self.s.m.bin(c, Bin::LShr, sel, shift);
-                let pick = self.s.m.bin(c, Bin::And, pick, fifteen);
-                let row = self.s.m.bin(c, Bin::And, lane, sixteen);
-                let other = self.s.m.bin(c, Bin::Xor, row, sixteen);
-                let at = self.s.m.bin(c, Bin::Or, other, pick);
-                let r = self.read_lane(x, at);
+                let pos = self.s.m.bin(c, Bin::And, lane, k15);
+                let lower = self.s.m.cmp(c, pred::IULT, pos, k8);
+                let packed = self.s.m.select(c, lower, lo, hi);
+                let shift = self.s.m.bin(c, Bin::And, pos, k7);
+                let shift = self.s.m.bin(c, Bin::Mul, shift, k4);
+                let pick = self.s.m.bin(c, Bin::LShr, packed, shift);
+                let pick = self.s.m.bin(c, Bin::And, pick, k15);
+                let not15 = self.s.m.i32(!15);
+                let mut row = self.s.m.bin(c, Bin::And, lane, not15);
+                if name == "v_permlanex16_b32" {
+                    row = self.s.m.bin(c, Bin::Xor, row, k16);
+                }
+                let src = self.s.m.bin(c, Bin::Or, row, pick);
+                let r = if fetch_inactive {
+                    self.read_lane_in_wave(x, src)
+                } else {
+                    // Ballot the console EXEC guard as well as the host's active
+                    // invocations. Never shuffle from an inactive host lane.
+                    let enabled = guard.unwrap_or_else(|| self.s.m.bool(true));
+                    let enabled = self.with_partial(c, enabled);
+                    let i32t = self.s.t.i32;
+                    let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                    let mask =
+                        self.s
+                            .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[enabled]);
+                    let lo = self.s.m.extract(c, mask, 0);
+                    let hi = self.s.m.extract(c, mask, 1);
+                    let lower = self.s.m.cmp(c, pred::IULT, src, k32);
+                    let word = self.s.m.select(c, lower, lo, hi);
+                    let bit = self.s.m.bin(c, Bin::And, src, k31);
+                    let bit = self.s.m.bin(c, Bin::LShr, word, bit);
+                    let bit = self.s.m.bin(c, Bin::And, bit, one);
+                    let active = self.s.m.cmp(c, pred::NE, bit, zero);
+                    let safe = self.s.m.select(c, active, src, lane);
+                    let read = self.read_lane_in_wave(x, safe);
+                    let fallback = if v.opsel & 2 != 0 {
+                        zero
+                    } else {
+                        let Some(Operand::Vector { reg, .. }) = v.dst else {
+                            return Err("a permlane result outside a VGPR");
+                        };
+                        self.i32_of(inst.read(Reg::V(reg)).ok_or("a permlane old value")?)?
+                    };
+                    self.s.m.select(c, active, read, fallback)
+                };
                 int(self, r)
             }
             "v_readlane_b32" => {
@@ -802,12 +884,12 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_readfirstlane_b32"
-                if inst
-                    .writes
-                    .first()
-                    .is_some_and(|w| self.x.res.waterfall.reads.contains(&w.1)) =>
+                if inst.writes.first().is_some_and(|w| {
+                    self.x.res.waterfall.reads.contains(&w.1)
+                        || self.value_waterfall.reads.contains(&w.1)
+                }) =>
             {
-                // A waterfall loop's read of a descriptor dword: the lane's own.
+                // A waterfall loop's read of a descriptor or value dword: the lane's own.
                 let a = s(self, 0)?;
                 int(self, a)
             }

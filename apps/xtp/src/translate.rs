@@ -173,18 +173,25 @@ pub fn run(
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
         );
     }
-    let mut target = emit::Target::ANY;
+    let stride_table = xtp_gpu::device::stride_table_on();
+    let mut target = emit::Target {
+        stride_table,
+        ..emit::Target::ANY
+    };
     if pipelines {
         target = Host::new(false).map_err(anyhow::Error::msg)?.target();
+        target.stride_table = stride_table;
     }
     if let Some((lanes_min, lanes_max)) = host_lanes {
         target = emit::Target {
             lanes_min,
             lanes_max,
-            stride_table: false,
+            stride_table,
         };
     }
-    if target != emit::Target::ANY {
+    if (target.lanes_min, target.lanes_max)
+        != (emit::Target::ANY.lanes_min, emit::Target::ANY.lanes_max)
+    {
         println!(
             "host waves   {}-{} lanes",
             target.lanes_min, target.lanes_max

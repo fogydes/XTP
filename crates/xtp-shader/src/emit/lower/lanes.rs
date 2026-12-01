@@ -11,7 +11,133 @@ use crate::emit::bitcode::{Attr, Bin, Cast, V, pred};
 use crate::emit::shader::flags;
 use crate::gfx10::{Dpp, Fields, Operand};
 use crate::ir::{Inst, Program, Reg, Value};
-use crate::structure::Bool;
+use crate::structure::{Atom, Bool, LaneExit, Structured};
+
+/// Per IR block: whether every lane that started the program runs the block
+/// the same number of times (no non-uniform lane branch controls it, directly
+/// or through a loop back edge). Returns `None` if the CFG has an indirect exit.
+pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
+    let n = st.exits.len();
+    let end = n;
+    let mut succ = vec![Vec::new(); n + 1];
+    for (b, exit) in st.exits.iter().enumerate() {
+        match *exit {
+            LaneExit::Jump(t) => succ[b].push(t),
+            LaneExit::Branch {
+                taken, not_taken, ..
+            } => {
+                succ[b].push(taken);
+                if not_taken != taken {
+                    succ[b].push(not_taken);
+                }
+            }
+            LaneExit::End => succ[b].push(end),
+            LaneExit::Indirect => return None,
+        }
+    }
+    // Compute which nodes can reach `end`. Any node trapped in a cycle that
+    // cannot reach `end` gets a synthetic edge to `end` for post-dominators so
+    // a branch with a non-terminating arm does not have the other arm
+    // post-dominating it, and is conservatively marked not all-lane below.
+    let mut rev = vec![Vec::new(); n + 1];
+    for (b, s) in succ.iter().enumerate() {
+        for &t in s {
+            rev[t].push(b);
+        }
+    }
+    let mut can_reach_end = vec![false; n + 1];
+    can_reach_end[end] = true;
+    let mut stack = vec![end];
+    while let Some(u) = stack.pop() {
+        for &p in &rev[u] {
+            if !can_reach_end[p] {
+                can_reach_end[p] = true;
+                stack.push(p);
+            }
+        }
+    }
+    for b in 0..n {
+        if !can_reach_end[b] {
+            succ[b].push(end);
+        }
+    }
+    let words = (n + 1).div_ceil(64);
+    let full = vec![u64::MAX; words];
+    let mut pdom: Vec<Vec<u64>> = (0..=n)
+        .map(|b| {
+            if b == end {
+                let mut v = vec![0u64; words];
+                v[end / 64] |= 1 << (end % 64);
+                v
+            } else {
+                full.clone()
+            }
+        })
+        .collect();
+    loop {
+        let mut changed = false;
+        for b in (0..n).rev() {
+            if succ[b].is_empty() {
+                continue;
+            }
+            let mut v = full.clone();
+            for &t in &succ[b] {
+                for w in 0..words {
+                    v[w] &= pdom[t][w];
+                }
+            }
+            v[b / 64] |= 1 << (b % 64);
+            if v != pdom[b] {
+                pdom[b] = v;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let has = |set: &[u64], b: usize| set[b / 64] >> (b % 64) & 1 != 0;
+    let mut non_uniform = vec![false; n];
+    let mut depends: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (d, exit) in st.exits.iter().enumerate() {
+        let LaneExit::Branch {
+            when,
+            taken,
+            not_taken,
+        } = *exit
+        else {
+            continue;
+        };
+        if taken == not_taken {
+            continue;
+        }
+        non_uniform[d] = !st
+            .bools
+            .support(when)
+            .iter()
+            .all(|a| matches!(a, Atom::Uniform(_)));
+        for (b, dep) in depends.iter_mut().enumerate() {
+            let strict = b != d && has(&pdom[d], b);
+            if !strict && (has(&pdom[taken], b) || has(&pdom[not_taken], b)) {
+                dep.push(d);
+            }
+        }
+    }
+    let mut all = can_reach_end[..n].to_vec();
+    loop {
+        let mut changed = false;
+        for b in 0..n {
+            if all[b] && depends[b].iter().any(|&d| non_uniform[d] || !all[d]) {
+                all[b] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Some(all)
+}
 
 /// Le sélecteur utilise ses six bits bas. Toutes les waves du groupe
 /// doivent contenir cette lane, y compris la dernière.
@@ -93,6 +219,19 @@ impl<'a> Lower<'a> {
                     .extend(phi.args.iter().filter(|a| inside.contains_key(a)));
             }
             for (i, inst) in block.insts.iter().enumerate() {
+                // A post-restore `v_readlane_b32` handled via `Section::reads`
+                // lowers its own shape and never reads the VGPR value left by
+                // the section; do not force that VGPR to be emitted too.
+                if inst.name() == "v_readlane_b32"
+                    && inst.writes.first().is_some_and(|&(_, w)| {
+                        self.sections.get(&b).is_some_and(|s| {
+                            s.values()
+                                .any(|sec| sec.end < i && sec.reads.contains_key(&w))
+                        })
+                    })
+                {
+                    continue;
+                }
                 for &(_, r) in &inst.reads {
                     if let Some(&(sb, start, end)) = inside.get(&r)
                         && !(sb == b && i > start && i < end)
@@ -110,7 +249,12 @@ impl<'a> Lower<'a> {
         const UNKNOWN: Why = "a whole-wave section step the simulation does not follow";
         let inst = &self.x.p.blocks[b].insts[i];
         for &(_, w) in &inst.writes {
-            let val = if self.section_out.contains(&w) {
+            let val = if let Some(&src) = self.value_waterfall.reductions.get(&w) {
+                match self.i32_of(src) {
+                    Ok(x) => Val::I32(x),
+                    Err(why) => Val::Missing(why),
+                }
+            } else if self.section_out.contains(&w) {
                 let shape = self.sections[&b][&start].shapes.get(&w).copied();
                 match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh)) {
                     Ok(x) => Val::I32(x),
@@ -131,6 +275,9 @@ impl<'a> Lower<'a> {
         use crate::emit::wave::{Op, Shape};
         let (op, src, mask, ident, prefix) = match shape {
             Shape::CountHi(mask) => {
+                if self.s.mesh.is_some() {
+                    return self.mesh_count_hi(mask);
+                }
                 if self.mask_data != MaskData::Console || self.split && !self.console_cf {
                     return Err("a count without the console wave's lanes");
                 }
@@ -192,6 +339,9 @@ impl<'a> Lower<'a> {
             }
         };
         if self.mask_data == MaskData::None {
+            if self.s.mesh.is_some() {
+                return self.mesh_wave_reduction(op, src, mask, ident, prefix);
+            }
             return Err("a wave reduction in a mesh shader");
         }
         if self.split && !self.console_cf {
@@ -264,7 +414,24 @@ impl<'a> Lower<'a> {
                 )
             }
         };
+        let one_host_wave = self
+            .s
+            .threads
+            .is_some_and(|t| t.iter().product::<u32>() <= 32);
+        if self.console_cf && self.split && !self.s.m.paired_lanes() && one_host_wave {
+            // One host wave holds the whole group: no upper half to add,
+            // whose stand-in 0 ([`Self::exchange`]) would break And, Min
+            // and signed or float Max.
+            return Ok(if float { self.as_int(r) } else { r });
+        }
         if self.console_cf && self.split {
+            let threads: u32 = self.s.threads.expect("compute").iter().product();
+            // A group of 32 threads or fewer fits in one host wave, so there
+            // is no upper half to combine with (combining with 0 would break
+            // AND, MIN and signed/float MAX).
+            if !self.s.m.paired_lanes() && threads <= 32 {
+                return Ok(if float { self.as_int(r) } else { r });
+            }
             // The halves exchange dwords: a float goes as its bits. (The
             // console adds a wave's floats in its own order, the host's
             // wave operations in theirs, and the halves' sums are added
@@ -608,7 +775,7 @@ impl<'a> Lower<'a> {
     }
 
     /// `x` of host lane `lane`, which is in the host wave.
-    fn read_lane_in_wave(&mut self, x: V, lane: V) -> V {
+    pub(super) fn read_lane_in_wave(&mut self, x: V, lane: V) -> V {
         self.s.op(
             self.cur,
             "waveReadLaneAt.i32",
@@ -867,8 +1034,8 @@ impl<'a> Lower<'a> {
 
     /// Whether the console flow can run this compute program on the host:
     /// used when a per-lane mask read needs all 64 console lanes.
-    /// Complete waves can run paired. A partial single wave can use the
-    /// original group exchange when it has no whole-wave section.
+    /// Complete waves can run paired; a partial single wave uses the group
+    /// exchange (skipping the upper-half combine at 32 threads or fewer).
     pub(super) fn console_flow_runs(&self) -> bool {
         if self.mask_data != MaskData::Console {
             return false;
@@ -884,11 +1051,7 @@ impl<'a> Lower<'a> {
             .flat_map(|b| &b.insts)
             .any(|i| i.name().contains("permute") && i.name() != "ds_bpermute_b32");
         if self.x.native.wave64 && !self.x.target.runs(64) {
-            let sections =
-                (0..p.blocks.len()).any(|b| !crate::emit::wave::sections(p, b).is_empty());
-            self.x.target.runs(32)
-                && !permute
-                && (threads.is_multiple_of(64) || threads < 64 && !sections)
+            self.x.target.runs(32) && !permute && (threads.is_multiple_of(64) || threads < 64)
         } else {
             self.x.target.runs(self.wave()) && !permute
         }
@@ -1097,5 +1260,28 @@ mod tests {
         words.extend(DS_WRITE);
         words.push(S_ENDPGM);
         assert!(!meet(&words));
+    }
+
+    #[test]
+    fn all_lane_blocks_rejects_infinite_loops_and_non_terminating_branches() {
+        // Block 0 branches per-lane: taken -> block 1 (infinite loop), not_taken -> block 2 (end).
+        // Neither the infinite loop nor the arm reached only by lanes avoiding it is all-lane.
+        let words = [
+            0x7D88_0085, // v_cmp_gt_u32 vcc, 5, v0
+            0xBE82_246A, // s_and_saveexec_b64 s[2:3], vcc
+            0xBF88_0001, // s_cbranch_execz +1 (to block 2)
+            0xBF82_FFFF, // block 1: s_branch -1 (self-loop)
+            S_ENDPGM,    // block 2: s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 8).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let all = super::all_lane_blocks(&st).unwrap();
+        assert!(all[0], "entry block runs in all lanes: {all:?}");
+        assert!(!all[1], "infinite loop must not be all-lane: {all:?}");
+        assert!(
+            !all[2],
+            "block skipped by lanes trapped in an infinite loop must not be all-lane: {all:?}"
+        );
     }
 }

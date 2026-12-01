@@ -368,6 +368,10 @@ struct Lower<'a> {
     mesh_primitive: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// Mesh: the group-shared scratch array of float and prefix wave reductions.
+    mesh_red: Option<V>,
+    /// Mesh: value-waterfall loops whose reads and compares collapse per lane.
+    value_waterfall: mesh::ValueWaterfall,
     /// Mesh: which values are the same in every lane (`mesh_prologue`).
     uniform: Option<uniform::Uniformity>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
@@ -662,6 +666,7 @@ impl<'a> Lower<'a> {
             let in_half = |i: &Inst| {
                 i.name().starts_with("ds_swizzle")
                     || i.name() == "ds_bpermute_b32"
+                    || i.name().starts_with("v_permlane")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
             };
             let whole = |i: &Inst| {
@@ -768,10 +773,6 @@ impl<'a> Lower<'a> {
                     .any(|i| i.name().contains("permute") && i.name() != "ds_bpermute_b32")
                 {
                     Some("ds_permute across the halves of a wave64 on a host without 64-lane waves")
-                } else if threads < 64
-                    && !(0..p.blocks.len()).all(|b| super::wave::sections(p, b).is_empty())
-                {
-                    Some("a whole-wave section of a wave64 on a host without 64-lane waves")
                 } else {
                     None
                 };
@@ -793,9 +794,14 @@ impl<'a> Lower<'a> {
                 let sections = super::wave::sections(p, b);
                 block.insts.iter().enumerate().any(|(i, inst)| {
                     matches!(inst.name(), "v_readlane_b32" | "v_writelane_b32")
-                        && !sections
-                            .iter()
-                            .any(|(&start, s)| (start..=s.end).contains(&i))
+                        && !sections.iter().any(|(&start, s)| {
+                            (start..=s.end).contains(&i)
+                                || i > s.end
+                                    && inst
+                                        .writes
+                                        .first()
+                                        .is_some_and(|w| s.reads.contains_key(&w.1))
+                        })
                 })
             });
             wants_console_flow |= x.target.runs(wave)
@@ -934,6 +940,8 @@ impl<'a> Lower<'a> {
             flat: None,
             mesh_primitive: None,
             no_barrier,
+            mesh_red: None,
+            value_waterfall: mesh::ValueWaterfall::default(),
             uniform: None,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {

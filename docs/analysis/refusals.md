@@ -24,11 +24,10 @@ first brief) is kept in sections 6 to 8.
   every stage), merged ES + GS (390), "a lane mask read as data" (281
   graphics programs, 5 compute), "a structured buffer of unknown stride"
   (204 compute and pixel) and "a descriptor read only as data" (72).
-- **One of the five is already solved behind a switch:** with
-  `XTP_STRIDE_TABLE=1` (stride's port of VIctory #193 and #704, on `main`)
-  178 of the 204 unknown-stride programs translate and validate; the 26
-  others move on to lane-mask classes. Turning it on needs one session
-  first (section 8).
+- **One of the five is solved by the runtime stride table (now on by default;
+  `XTP_STRIDE_TABLE=0` turns it off):** stride's port of VIctory #193 and #704
+  translates and validates 178 of the 204 unknown-stride programs; the 26
+  others move on to lane-mask classes (section 8).
 - **Methods and files per class (section 3), and twelve new tasks beside
   meshdata (section 4):** six can start now with no file in common
   (masks, wave64, pixel inputs, scalar gaps, the stride table, validator
@@ -127,7 +126,7 @@ site is the first file.
 | 1 | a scalar memory read as data | fork `dead` and `view_address` (578d459, portable); shader.md R1 (sort by where the address comes from; a root CBV or SRV address read raw from that root view); shadPS4: user data read through pointers flattened on the host before the draw (04f38afd to confirm) | `resource.rs`, `resource/`, `emit/lower/smem.rs` | meshdata (in progress; smem.rs after rawfix) |
 | 2 | a merged ES + GS program (not attempted) | our own (shader.md G1 + G2: the ES then the GS in one mesh-shader group, the ESGS ring in group-shared memory, emit and cut as strip outputs); xcl for behaviour only | `native.rs`, `io.rs`, `emit/shader.rs`, new `emit/lower/geometry.rs`, `emit/mod.rs`, `apps/xtp/src/survey.rs`, `crates/xtp-gpu/src/pipeline/host.rs` | W10 |
 | 3 | a lane mask read as data | the fork's unspill (parked masks) is in (819ef9b); the rest is ours: shader.md M1 (keep the mask as a number, each lane tests its own bit by its console lane), and for mesh programs a group-shared exchange of the two halves' ballots (mesh groups have group-shared memory); pixel and vertex programs have none (§5) | `emit/lower/mask.rs`, `emit/lower/compare.rs`, `structure.rs` | W1 |
-| 4 | a structured buffer of unknown stride | VIctory #193 and #704, ported by stride (54ab53d), behind `XTP_STRIDE_TABLE=1`: with it 178 of the 204 translate and validate, 26 move on to lane-mask classes (18 "lane mask read as data", 7 "lane-mask join of an untracked mask", 1 "lanes elsewhere") | `apps/xtp/src/survey.rs` (count with the table), `crates/xtp-gpu/src/device.rs` (the default) | W5, after one session (§8) |
+| 4 | a structured buffer of unknown stride | VIctory #193 and #704, ported by stride (54ab53d), now on by default (`XTP_STRIDE_TABLE=0` turns it off): with it 178 of the 204 translate and validate, 26 move on to lane-mask classes (18 "lane mask read as data", 7 "lane-mask join of an untracked mask", 1 "lanes elsewhere") | `apps/xtp/src/survey.rs` (follows `XTP_STRIDE_TABLE`), `crates/xtp-gpu/src/device.rs` (on by default) | W5 (done) |
 | 5 | a descriptor read only as data | fork `view_address` with `USER_VIEW_ADDRESS` (the host passes a view's address as a user-data dword); shader.md R2 (the title's descriptor bytes bound as one raw view); D3D12 limit in §5 | `emit/lower/smem.rs` (`descriptor_data`), `emit/host.rs`, `crates/xtp-gpu/src/draw.rs` (shared) | W7 |
 | 6 | an address not from a root parameter | fork `by_address` (title memory by address through a page directory, fork study §3.3); shadPS4 reads such memory through buffer device addresses, which D3D12 lacks (§5) | `resource.rs`, new `emit/lower/memory.rs`, new `crates/xtp-gpu/src/memory.rs`, `draw.rs` (shared) | W12 |
 | 7 | console wave64 lanes in a group of more than 64 threads | pick 12 (ours, landed) extended to `v_mbcnt`, `s_bcnt1` of a 64-lane compare and `v_readfirstlane` through its exchange, then loops (§7); the fork's exact forms (`wave_base`, `exchange_pair`, 578d459 + 6a2d9f9) for groups whose waves are not consecutive | `emit/lower/lanes.rs`, `emit/lower/mod.rs`, `emit/wave.rs`, `emit/split_tests.rs` | W2 |
@@ -174,7 +173,7 @@ rects `crates/xtp-gpu/src/pipeline/host.rs`, `emit/rect_gs.rs`.
 | **W2 wave64** | groups of more than 64 threads, whole-wave sections and their steps, the wave64 mesh first-lane read, `v_permlanex16_b32` | `emit/lower/lanes.rs`, `emit/lower/mesh.rs`, `emit/wave.rs`, `emit/lower/mod.rs` (the refusal sites at 590–610), `emit/split_tests.rs` |
 | **W3 inputs** | first half of an interpolation, computed barycentrics, barycentrics read directly, hardware SGPR input, conditional export | `emit/lower/input.rs`, `emit/lower/export.rs`, `io.rs` |
 | **W4 scalar gaps** | `v_cvt_f32_f64`, `s_getpc_b64` | `emit/lower/valu.rs`, `emit/lower/salu.rs` |
-| **W5 stride on** | structured buffer of unknown stride | `apps/xtp/src/survey.rs` (a `--stride-table` switch, so the survey counts what the table translates), `crates/xtp-gpu/src/device.rs` (on by default once the session of §8 passes) |
+| **W5 stride on** | structured buffer of unknown stride | `apps/xtp/src/survey.rs` and `apps/xtp/src/translate.rs` (follow `XTP_STRIDE_TABLE`), `crates/xtp-gpu/src/device.rs` (on by default; `XTP_STRIDE_TABLE=0` turns it off) |
 | **W6 validator** | the validator's refusals (a survey with `--validate` first) | `emit/container.rs`, `emit/shader.rs`, `emit/validator.rs` |
 
 ### Wave 2: after a holder delivers
@@ -565,7 +564,8 @@ no refusal here. Pass and target: the list and outputs of section 6.2.
 
 ## 8. Is `XTP_STRIDE_TABLE=1` safe to turn on in the image sessions now?
 
-**Not shown yet: one session first.** What is known:
+**Now on by default (`XTP_STRIDE_TABLE=0` turns it off).** Historical session
+notes before the default flipped:
 
 | Session | Build | Switches | Result |
 |---|---|---|---|
