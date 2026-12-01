@@ -768,10 +768,6 @@ impl<'a> Lower<'a> {
                     .any(|i| i.name().contains("permute") && i.name() != "ds_bpermute_b32")
                 {
                     Some("ds_permute across the halves of a wave64 on a host without 64-lane waves")
-                } else if threads < 64
-                    && !(0..p.blocks.len()).all(|b| super::wave::sections(p, b).is_empty())
-                {
-                    Some("a whole-wave section of a wave64 on a host without 64-lane waves")
                 } else {
                     None
                 };

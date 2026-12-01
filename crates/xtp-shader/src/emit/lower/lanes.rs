@@ -264,6 +264,16 @@ impl<'a> Lower<'a> {
                 )
             }
         };
+        let one_host_wave = self
+            .s
+            .threads
+            .is_some_and(|t| t.iter().product::<u32>() <= 32);
+        if self.console_cf && self.split && !self.s.m.paired_lanes() && one_host_wave {
+            // One host wave holds the whole group: no upper half to add,
+            // whose stand-in 0 ([`Self::exchange`]) would break And, Min
+            // and signed or float Max.
+            return Ok(if float { self.as_int(r) } else { r });
+        }
         if self.console_cf && self.split {
             // The halves exchange dwords: a float goes as its bits. (The
             // console adds a wave's floats in its own order, the host's
@@ -867,8 +877,8 @@ impl<'a> Lower<'a> {
 
     /// Whether the console flow can run this compute program on the host:
     /// used when a per-lane mask read needs all 64 console lanes.
-    /// Complete waves can run paired. A partial single wave can use the
-    /// original group exchange when it has no whole-wave section.
+    /// Complete waves can run paired; a partial single wave uses the group
+    /// exchange (skipping the upper-half combine at 32 threads or fewer).
     pub(super) fn console_flow_runs(&self) -> bool {
         if self.mask_data != MaskData::Console {
             return false;
@@ -884,11 +894,7 @@ impl<'a> Lower<'a> {
             .flat_map(|b| &b.insts)
             .any(|i| i.name().contains("permute") && i.name() != "ds_bpermute_b32");
         if self.x.native.wave64 && !self.x.target.runs(64) {
-            let sections =
-                (0..p.blocks.len()).any(|b| !crate::emit::wave::sections(p, b).is_empty());
-            self.x.target.runs(32)
-                && !permute
-                && (threads.is_multiple_of(64) || threads < 64 && !sections)
+            self.x.target.runs(32) && !permute && (threads.is_multiple_of(64) || threads < 64)
         } else {
             self.x.target.runs(self.wave()) && !permute
         }
