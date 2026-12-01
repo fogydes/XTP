@@ -123,6 +123,8 @@ pub mod uma;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+mod wcback;
+#[cfg(windows)]
 mod workers;
 
 #[cfg(windows)]
@@ -132,3 +134,5 @@ pub use watch::{
     KernelWrite, copy_asks, guarding, kernel_writing as kernel_will_write, set_alias_lookup,
     title_memory_remapped, writing as kernel_wrote,
 };
+#[cfg(windows)]
+pub use wcback::{title_memory_released, title_memory_write_combined};
