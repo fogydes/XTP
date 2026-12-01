@@ -3,7 +3,7 @@
 // edsuuu/VI-BR-PORT@370700b6, the floor follows crbns/victory-tapin@a08708c3
 // and the probe-garbage filters follow beloooo's VIctory-Belobug-AMD.
 
-#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0, flags=DESCRIPTORS_VOLATILE)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0, flags=DESCRIPTORS_VOLATILE)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -16,10 +16,14 @@ cbuffer Set : register(b0) {
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float lamps;
     float cut; float floor_share; float min_light;
+    float once; uint chroma_scrub;
 };
 Texture2D<float> depth : register(t0);
 // Cell radiance and mean log luminance, then the slow RGB mean at CELLS,
 // then the cell positions. GEO holds slow luminance in linear and log space.
+// From SHARES on, the share of the light that is the title's own at each of
+// the 25 places of a cell the keep reads (x; y: written).
+#define SHARES (2 * CELLS + 1)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three per point: red, green and blue, each a mean and a direction.
 // The last element says whether a gather has run.
@@ -54,6 +58,10 @@ void keep(uint3 at : SV_DispatchThreadID) {
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
         c /= max(1.0, dot(c, LUMA) / bound);
+        // Not the stand-in's own light, reflected (XTP_AMBIENT_ONCE): the
+        // raise noted which share of the light at this place is the title's.
+        float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
+        if (once > 0.0 && share.y > 0.0) c *= saturate(share.x);
         sum += c;
         if (cut > 0.0 || floor_share > 0.0) log_sum += log(dot(c, LUMA) + 1e-3);
     }
@@ -286,14 +294,35 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // a faint violet by the line above. The sky's light keeps green above
     // 0.4x blue, sunsets keep blue low, so neither is touched.
     if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    if (chroma_scrub != 0) {
+        // Opt-in chromatic probe-garbage scrub (XTP_AMBIENT_CHROMA_SCRUB=1):
+        // acid-green (> 2.5x max(r, b)) and electric-cyan (r < 0.35 * min(g, b))
+        // spikes left by unbuilt/stale screen probes on thin foliage edges.
+        // Daylight, blue sky, coastal/deep water tones, warm sunset/lamp light,
+        // and natural foliage bounce stay within these channel ratios.
+        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
+        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
+    }
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
-    // Preserve the estimate in each channel while bounding their combined luminance.
-    float3 extra = max(was - found, 0.0);
-    float room = max(0.0, top - dot(found, LUMA));
-    light[p] = pack(found + extra * min(1.0, room / max(dot(extra, LUMA), 1e-6)));
+    // Never under the estimate: the title's rays find nothing here (its
+    // structure builder is held), so the estimate is always the floor.
+    float3 now = max(was, found);
+    light[p] = pack(now);
+    if (once > 0.0) {
+        // At the places the next keep reads, the share of the light that is
+        // the title's own.
+        float2 gc = (float2(p) + 0.5) / size * float2(CX, CY);
+        uint2 cell = min(uint2(gc), uint2(CX - 1, CY - 1));
+        uint2 k = min(uint2((gc - float2(cell)) * 5.0), uint2(4, 4));
+        uint2 q = uint2((float2(cell) + (float2(k) + 0.5) / 5.0) * size / float2(CX, CY));
+        if (q.x == uint(p.x) && q.y == uint(p.y)) {
+            float share = dot(was, LUMA) / max(dot(now, LUMA), 1e-6);
+            cells[SHARES + (cell.y * CX + cell.x) * 25 + k.y * 5 + k.x] = float4(share, 1.0, 0.0, 0.0);
+        }
+    }
 }
 #endif

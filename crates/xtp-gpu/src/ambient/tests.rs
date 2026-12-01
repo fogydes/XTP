@@ -789,6 +789,155 @@ fn min_light_lifts_dark_estimate_without_affecting_bright_scenes() {
 }
 
 #[test]
+fn once_and_chroma_scrub_are_asked_for_exactly() {
+    for text in [
+        None,
+        Some(""),
+        Some("0"),
+        Some(" 1 "),
+        Some("on"),
+        Some("true"),
+        Some("2"),
+    ] {
+        let settings = Settings::read(|name| match name {
+            "XTP_AMBIENT_ONCE" | "XTP_AMBIENT_CHROMA_SCRUB" => text.map(str::to_owned),
+            _ => None,
+        });
+        assert!(
+            !settings.once && !settings.chroma_scrub,
+            "{text:?} must not turn them on"
+        );
+    }
+    let settings = settings_with(&[("XTP_AMBIENT_ONCE", "1"), ("XTP_AMBIENT_CHROMA_SCRUB", "1")]);
+    assert!(settings.once && settings.chroma_scrub);
+    assert!(SOURCE.contains("float once;"));
+    assert!(SOURCE.contains("chroma_scrub != 0"));
+    assert!(SOURCE.contains("SHARES + (at.y * CX + at.x) * 25"));
+}
+
+#[test]
+fn chroma_scrub_drops_probe_colour_spikes_and_keeps_plain_light() {
+    let Some(gpu) = testgpu::device("ambient chroma scrub") else {
+        return;
+    };
+    let channel = |bits: u32, at: usize| {
+        [(bits & 511), ((bits >> 9) & 511), ((bits >> 18) & 511)][at] as f32
+            * 2.0f32.powi((bits >> 27) as i32 - 24)
+    };
+    let estimate = Settings {
+        mode: Mode::Estimate(0.8),
+        ..settings_with(&[])
+    };
+    let scrubbed = Settings {
+        chroma_scrub: true,
+        ..estimate
+    };
+    let plain = Passes::make(&gpu.device, estimate).unwrap();
+    let scrub = Passes::make(&gpu.device, scrubbed).unwrap();
+    let scene = Scene::new(&gpu.device);
+    let list = gpu.new_list().unwrap();
+    scene.prepare(&list);
+    // A uniform estimate of 2.0: the resolve raises to 1.6 with level 0.8.
+    scene.clear_radiance(&list, 2.0, &[]);
+    assert!(plain.record(&list, estimate, &scene.bound(Role::Radiance)));
+    assert!(scrub.record(&list, scrubbed, &scene.bound(Role::Radiance)));
+
+    // Acid-green and electric-cyan leftovers above the estimate keep their
+    // spiked channel without the scrub and stand at the estimate with it.
+    // Plain light twice the estimate is within the ratios both keep.
+    let cases: [(&str, u32, usize, f32, f32); 3] = [
+        ("acid green", pack9e5([0.3, 3.0, 0.3]), 1, 3.0, 1.6),
+        ("electric cyan", pack9e5([0.5, 2.0, 2.5]), 2, 2.5, 1.6),
+        ("plain light", pack9e5([2.0, 2.0, 2.0]), 0, 2.0, 2.0),
+    ];
+    let mut reads = Vec::new();
+    for (_, word, _, _, _) in cases {
+        scene.clear_light(&list, word);
+        assert!(plain.record(&list, estimate, &scene.bound(Role::Resolve)));
+        reads.push(Readback::copy(&gpu, &list, &scene.light));
+        scene.clear_light(&list, word);
+        assert!(scrub.record(&list, scrubbed, &scene.bound(Role::Resolve)));
+        reads.push(Readback::copy(&gpu, &list, &scene.light));
+    }
+    list.close();
+    gpu.execute(&[&list]);
+    gpu.drain();
+
+    for ((name, _, at, without, _), read) in cases.iter().zip(reads.as_chunks::<2>().0) {
+        let got = channel(read[0].word(64, 36, 0), *at);
+        assert!(
+            (got - without).abs() < 0.02,
+            "{name} without the scrub: {got}, want {without}"
+        );
+    }
+    for ((name, _, at, _, with), read) in cases.iter().zip(reads.as_chunks::<2>().0) {
+        let got = channel(read[1].word(64, 36, 0), *at);
+        assert!(
+            (got - with).abs() < 0.02,
+            "{name} with the scrub: {got}, want {with}"
+        );
+    }
+}
+
+#[test]
+fn once_counts_only_the_light_the_title_left() {
+    let Some(gpu) = testgpu::device("ambient once") else {
+        return;
+    };
+    let estimate = Settings {
+        mode: Mode::Estimate(1.0),
+        ..settings_with(&[])
+    };
+    let once = Settings {
+        once: true,
+        ..estimate
+    };
+    let plain = Passes::make(&gpu.device, estimate).unwrap();
+    let counted = Passes::make(&gpu.device, once).unwrap();
+    let scene = Scene::new(&gpu.device);
+    let list = gpu.new_list().unwrap();
+    scene.prepare(&list);
+    scene.clear_radiance(&list, 1.0, &[]);
+    assert!(plain.record(&list, estimate, &scene.bound(Role::Radiance)));
+    assert!(counted.record(&list, once, &scene.bound(Role::Radiance)));
+
+    // The first resolve raises both to the estimate: the radiance is all the
+    // title's own (the light was cleared), so the shares say so.
+    let first_plain = scene.resolve_light(&gpu, &list, &plain, estimate);
+    let first_once = scene.resolve_light(&gpu, &list, &counted, once);
+
+    // The same light a second time: without `once` the keep counts it all
+    // again (the stand-in's own light coming back), with `once` only by the
+    // share the raise noted, which the first raise left at nothing.
+    scene.clear_radiance(&list, 1.0, &[]);
+    assert!(plain.record(&list, estimate, &scene.bound(Role::Radiance)));
+    assert!(counted.record(&list, once, &scene.bound(Role::Radiance)));
+    let again_plain = scene.resolve_light(&gpu, &list, &plain, estimate);
+    let again_once = scene.resolve_light(&gpu, &list, &counted, once);
+    list.close();
+    gpu.execute(&[&list]);
+    gpu.drain();
+
+    for (name, read) in [("first plain", &first_plain), ("first once", &first_once)] {
+        let got = gray(read.word(64, 36, 0));
+        assert!((got - 1.0).abs() < 0.05, "{name}: {got}, want 1.0");
+    }
+    // At this scene's 2 texels a cell (a real frame has 20), only 4 of the
+    // 25 share places a keep reads round-trip through the raise, so the
+    // counted keep loses those four and keeps the rest: less light, not none.
+    let without = gray(again_plain.word(64, 36, 0));
+    let with = gray(again_once.word(64, 36, 0));
+    assert!(
+        without > 0.95,
+        "without once: {without}, want the estimate again"
+    );
+    assert!(
+        with < 0.95 && with < without,
+        "with once: {with}, want the stand-in's own light counted down under {without}"
+    );
+}
+
+#[test]
 fn neutral_probe_settings() {
     for text in [
         None,

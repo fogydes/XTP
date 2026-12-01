@@ -96,6 +96,8 @@ struct Settings {
     min_light: f32,
     specular: Option<(f32, f32)>,
     neutral: Option<f32>,
+    once: bool,
+    chroma_scrub: bool,
 }
 
 impl Settings {
@@ -106,8 +108,12 @@ impl Settings {
     /// frame mean in estimate mode (bounded by 20).
     /// XTP_PROBE_NEUTRAL sets a positive light level (capped at 2) that
     /// replaces the resolve's light with neutral irradiance.
+    /// XTP_AMBIENT_ONCE=1 makes the estimate one bounce of the title's own
+    /// light, not of the stand-in's too. XTP_AMBIENT_CHROMA_SCRUB=1 drops
+    /// acid-green and electric-cyan probe garbage as well.
     fn read(get: impl Fn(&str) -> Option<String>) -> Self {
         let number = |name| get(name).as_deref().and_then(positive).unwrap_or_default();
+        let asked = |name| get(name).as_deref() == Some("1");
         Self {
             mode: Mode::parse(&get("XTP_AMBIENT").unwrap_or_default()),
             air: number("XTP_AMBIENT_AIR"),
@@ -122,6 +128,8 @@ impl Settings {
                 Some((share, sky))
             }),
             neutral: get("XTP_PROBE_NEUTRAL").as_deref().and_then(parse_neutral),
+            once: asked("XTP_AMBIENT_ONCE"),
+            chroma_scrub: asked("XTP_AMBIENT_CHROMA_SCRUB"),
         }
     }
 
@@ -312,7 +320,10 @@ pub(crate) fn neutral_target(image: &Texture, width: u64, height: u32) -> Option
 }
 
 const SOURCE: &str = include_str!("ambient.hlsl");
-const CELL_BYTES: u64 = (2 * 64 * 36 + 2) * 16;
+// The cells: their radiance, the slow mean, where they are, the slow
+// luminance in linear and log space, then the 25 shares of a cell the keep
+// reads (XTP_AMBIENT_ONCE).
+const CELL_BYTES: u64 = (2 * 64 * 36 + 1 + 25 * 64 * 36) * 16;
 const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 
 struct Passes {
@@ -576,6 +587,8 @@ impl Passes {
             settings.cut.to_bits(),
             settings.floor.to_bits(),
             settings.min_light.to_bits(),
+            (if settings.once { 1.0f32 } else { 0.0 }).to_bits(),
+            u32::from(settings.chroma_scrub),
         ];
         list.keep(&bound.image.resource);
         if let Some(depth) = &bound.depth {
