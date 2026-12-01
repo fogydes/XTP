@@ -6,7 +6,7 @@
 //! the immediate samplers, and directly indexed heaps.
 
 use std::ffi::{CStr, CString};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1717,10 +1717,47 @@ pub(crate) fn root_signature(
         }
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+                .to_vec();
+        if root_cache() {
+            use windows::core::Interface;
+
+            // The device is in the key: a root signature is its device's.
+            let key = (device.as_raw() as usize, bytes.clone());
+            let mut signatures = ROOT_SIGNATURES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(SharedRoot(root)) = signatures.get(&key) {
+                return Ok((root.clone(), bytes));
+            }
+            // SAFETY: the bytes are the signature just serialized.
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &bytes)?;
+            signatures.insert(key, SharedRoot(root.clone()));
+            return Ok((root, bytes));
+        }
+        // SAFETY: the bytes are the signature just serialized.
+        Ok((device.CreateRootSignature(0, &bytes)?, bytes))
     }
 }
+
+/// Whether pipelines of the same layout share one compiled root signature
+/// (`XTP_ROOT_CACHE`, on by default; `0`: one per pipeline, as before).
+/// The key is the serialized signature, so a hit is the same signature.
+fn root_cache() -> bool {
+    static ON: LazyLock<xtp_core::ab::Switch<bool>> =
+        LazyLock::new(|| xtp_core::ab::switch("XTP_ROOT_CACHE", true));
+    ON.get()
+}
+
+struct SharedRoot(ID3D12RootSignature);
+// SAFETY: a D3D12 object is free-threaded, and a root signature is
+// immutable once made.
+unsafe impl Send for SharedRoot {}
+// SAFETY: shared read-only; the reference count is atomic.
+unsafe impl Sync for SharedRoot {}
+
+/// Compiled root signatures by device and serialized bytes.
+type RootSignatures = std::sync::Mutex<std::collections::HashMap<(usize, Vec<u8>), SharedRoot>>;
+static ROOT_SIGNATURES: LazyLock<RootSignatures> =
+    LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 #[cfg(test)]
 mod tests {
@@ -1869,6 +1906,24 @@ mod tests {
     }
 
     /// A wave64 mesh pipeline is refused before any of its shaders is
+    /// Pipelines of one layout share a root signature: two asks of the
+    /// same description give the same object, a different one its own.
+    #[test]
+    fn pipelines_of_one_layout_share_a_root_signature() {
+        use windows::core::Interface;
+
+        let test = "pipeline::host::tests::pipelines_of_one_layout_share_a_root_signature";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let device = gpu.host().device.cast::<ID3D12Device1>().unwrap();
+        let first = root_signature(&device, &[], &[], true).unwrap();
+        let second = root_signature(&device, &[], &[], true).unwrap();
+        assert_eq!(first.0.as_raw(), second.0.as_raw(), "shared");
+        let graphics = root_signature(&device, &[], &[], false).unwrap();
+        assert_ne!(graphics.0.as_raw(), first.0.as_raw(), "its own");
+    }
+
     /// translated only with `XTP_WAVE64_MESH=refuse` (or a target with
     /// 64-lane waves forced on a host without them): by default the
     /// translator decides, so on a host without 64-lane waves (WARP,
