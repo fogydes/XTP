@@ -3,11 +3,16 @@
 mod allocation;
 mod dispatch;
 pub(crate) use allocation::ResultBuffer;
-#[cfg(test)]
-pub(super) use dispatch::dispatch_descriptor_tlas_in;
-pub(crate) use dispatch::dispatch_descriptors_tlas_in;
+#[cfg(feature = "diagnostics")]
+pub(crate) use dispatch::note_indirect_clamped;
 pub use dispatch::{
     IndirectTlas, dispatch_descriptor_tlas, dispatch_indirect_tlas, prepare_indirect_tlas,
+};
+#[cfg(test)]
+pub(super) use dispatch::{dispatch_descriptor_tlas_in, dispatch_indirect_tlas_in};
+pub(crate) use dispatch::{
+    dispatch_descriptors_tlas_in, dispatch_indirect_tlas_with, indirect_tlas_signature,
+    prepare_indirect_tlas_in,
 };
 pub(crate) mod compaction;
 mod console;

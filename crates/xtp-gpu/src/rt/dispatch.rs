@@ -6,9 +6,40 @@ use super::*;
 use std::collections::VecDeque;
 use windows::core::s;
 
-/// Bytes of one composed indirect trace command: the TLAS root SRV, the
-/// groups, and four bytes that keep every SRV address on eight bytes.
+/// Bytes of one composed indirect trace command without a group base: the
+/// TLAS root SRV, the groups, and four bytes that keep every SRV address on
+/// eight bytes.
 const INDIRECT_STRIDE: u32 = 24;
+/// Bytes of one composed indirect trace command with a group base: the TLAS
+/// root SRV (8), three zero base constants (12), and the groups (12).
+const INDIRECT_BASE_STRIDE: u32 = 32;
+/// `trace_args.hlsl` shape flags: read command count from `count`, emit
+/// three zero group-base constants before the dispatch, count clamped
+/// records in diagnostics, and place the group base before the TLAS SRV
+/// when the base's root parameter index precedes the TLAS's.
+const FLAG_COUNTED: u32 = 1;
+const FLAG_WITH_BASE: u32 = 2;
+const FLAG_CLAMPED: u32 = 4;
+const FLAG_BASE_FIRST: u32 = 8;
+
+/// Order of the group-base constants relative to the TLAS root SRV in a
+/// composed indirect command (D3D12 requires ascending root parameter indices).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BaseLayout {
+    None,
+    BeforeTlas,
+    AfterTlas,
+}
+
+impl BaseLayout {
+    fn for_params(tlas_param: u32, base: Option<(u32, u32)>) -> Self {
+        match base {
+            None => Self::None,
+            Some((base_param, _)) if base_param < tlas_param => Self::BeforeTlas,
+            Some(_) => Self::AfterTlas,
+        }
+    }
+}
 /// Where the composed commands start; the command count leads.
 const COMMANDS_AT: u64 = 8;
 /// Indirect trace records one preparation composes at most.
@@ -21,11 +52,35 @@ pub(super) fn signature(
     params: &[u32],
     stride: u32,
 ) -> Option<ID3D12CommandSignature> {
+    signature_with_base(root, params, None, stride)
+}
+
+fn signature_with_base(
+    root: &ID3D12RootSignature,
+    params: &[u32],
+    base: Option<(u32, u32)>,
+    stride: u32,
+) -> Option<ID3D12CommandSignature> {
     static CACHE: Mutex<Signatures> = Mutex::new(Signatures(VecDeque::new()));
     CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(root, params, stride)
+        .get(root, params, base, stride)
+}
+
+/// Command signature for an indirect trace with one TLAS root SRV at `param`
+/// and optional three-dword group-base root constants at `base`.
+pub(crate) fn indirect_tlas_signature(
+    root: &ID3D12RootSignature,
+    param: u32,
+    base: Option<(u32, u32)>,
+) -> Option<ID3D12CommandSignature> {
+    let stride = if base.is_some() {
+        INDIRECT_BASE_STRIDE
+    } else {
+        INDIRECT_STRIDE
+    };
+    signature_with_base(root, &[param], base, stride)
 }
 
 /// A retained root prevents its COM address from being reused for a different
@@ -34,6 +89,7 @@ pub(super) fn signature(
 struct Signature {
     root: ID3D12RootSignature,
     params: Vec<u32>,
+    base: Option<(u32, u32)>,
     stride: u32,
     commands: ID3D12CommandSignature,
 }
@@ -47,10 +103,14 @@ impl Signatures {
         &mut self,
         root: &ID3D12RootSignature,
         params: &[u32],
+        base: Option<(u32, u32)>,
         stride: u32,
     ) -> Option<ID3D12CommandSignature> {
         if let Some(i) = self.0.iter().rposition(|s| {
-            s.root.as_raw() == root.as_raw() && s.params.as_slice() == params && s.stride == stride
+            s.root.as_raw() == root.as_raw()
+                && s.params.as_slice() == params
+                && s.base == base
+                && s.stride == stride
         }) {
             let hit = self.0.remove(i)?;
             let commands = hit.commands.clone();
@@ -59,13 +119,14 @@ impl Signatures {
         }
         // Create under the lock, so concurrent first uses make it only once.
         // A failed creation is not cached: a later request can retry it.
-        let commands = make_signature(root, params, stride)?;
+        let commands = make_signature(root, params, base, stride)?;
         if self.0.len() == Self::LIMIT {
             self.0.pop_front();
         }
         self.0.push_back(Signature {
             root: root.clone(),
             params: params.to_vec(),
+            base,
             stride,
             commands: commands.clone(),
         });
@@ -76,10 +137,29 @@ impl Signatures {
 fn make_signature(
     root: &ID3D12RootSignature,
     params: &[u32],
+    base: Option<(u32, u32)>,
     stride: u32,
 ) -> Option<ID3D12CommandSignature> {
-    let mut args = Vec::with_capacity(params.len() + 1);
+    let mut args = Vec::with_capacity(params.len() + usize::from(base.is_some()) + 1);
+    let mut pending_base = base.map(|(param, offset)| {
+        let mut constants = D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            ..Default::default()
+        };
+        constants.Anonymous.Constant = D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+            RootParameterIndex: param,
+            DestOffsetIn32BitValues: offset,
+            Num32BitValuesToSet: 3,
+        };
+        (param, constants)
+    });
     for &param in params {
+        if let Some((base_param, constants)) = pending_base
+            && base_param < param
+        {
+            args.push(constants);
+            pending_base = None;
+        }
         let mut srv = D3D12_INDIRECT_ARGUMENT_DESC {
             Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
             ..Default::default()
@@ -88,6 +168,9 @@ fn make_signature(
             RootParameterIndex: param,
         };
         args.push(srv);
+    }
+    if let Some((_, constants)) = pending_base {
+        args.push(constants);
     }
     args.push(D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
@@ -109,7 +192,7 @@ fn make_signature(
     };
     if let Err(error) = made {
         // A root parameter that is no root SRV (a one-view table) lands here.
-        tracing::warn!(%error, ?params, "no trace command signature: the trace is dropped");
+        tracing::warn!(%error, ?params, ?base, "no trace command signature: the trace is dropped");
         return None;
     }
     signature
@@ -273,6 +356,83 @@ pub(super) fn dispatch(
 pub struct IndirectTlas {
     commands: ID3D12Resource,
     records: u32,
+    base_layout: BaseLayout,
+}
+
+#[cfg(test)]
+impl IndirectTlas {
+    pub(super) fn commands_buffer(&self) -> &ID3D12Resource {
+        &self.commands
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+static INDIRECT_CLAMPED: AtomicU64 = AtomicU64::new(0);
+
+/// Counts active indirect trace records whose group counts were clamped to
+/// 65535 and logs at powers of two.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_indirect_clamped(records: u32) {
+    let added = u64::from(records);
+    let prev = INDIRECT_CLAMPED.fetch_add(added, Ordering::Relaxed);
+    let total = prev + added;
+    if prev == 0 || total.ilog2() > prev.ilog2() {
+        tracing::warn!(
+            records,
+            total,
+            "indirect trace dispatch clamped group counts over {MAX_GROUPS}"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+pub(super) fn indirect_clamped() -> u64 {
+    INDIRECT_CLAMPED.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "diagnostics")]
+struct ClampPage {
+    page: Option<(ID3D12Resource, usize)>,
+    used: usize,
+}
+
+#[cfg(feature = "diagnostics")]
+fn reserve_clamp_slot(list: &HostList, hash: &str) -> Option<u64> {
+    const PAGE_BYTES: usize = 64 << 10;
+    const SLOT_BYTES: usize = 8;
+    static PAGE: Mutex<ClampPage> = Mutex::new(ClampPage {
+        page: None,
+        used: 0,
+    });
+    let (page, offset, data) = {
+        let mut guard = PAGE.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.page.is_none() || guard.used == PAGE_BYTES {
+            let (page, data) = crate::host::made()?.shared_buffer(PAGE_BYTES as u64)?;
+            guard.page = Some((page, data as usize));
+            guard.used = 0;
+        }
+        let (page, data) = guard.page.as_ref()?;
+        let (page, data) = (page.clone(), *data);
+        let offset = guard.used;
+        guard.used += SLOT_BYTES;
+        (page, offset, data + offset)
+    };
+    // SAFETY: the slot is eight-byte aligned and inside the live page.
+    let gpu = unsafe { page.GetGPUVirtualAddress() } + offset as u64;
+    let kept = page.clone();
+    list.defer_host((0, 0), move || {
+        let _ = &kept;
+        // SAFETY: aligned u32 inside the retained mapped shared page; replay
+        // waits for the preceding submission before zeroing it again.
+        unsafe { (data as *mut u32).write_volatile(0) };
+    });
+    list.keep(&page);
+    list.dispatch_sample(crate::indirect::Sample::TraceClamped {
+        _buffer: page,
+        data,
+        hash: hash.to_owned(),
+    });
+    Some(gpu)
 }
 
 /// Composes, on the GPU at this place in the list, the commands of a trace
@@ -300,12 +460,38 @@ pub unsafe fn prepare_indirect_tlas(
     (arguments, stride, records): (u64, u32, u32),
     count: Option<u64>,
 ) -> Option<IndirectTlas> {
-    let recorder = Recorder::new(crate::list::host_list(title_list)?)?;
+    prepare_indirect_tlas_in(
+        crate::list::host_list(title_list)?,
+        handle,
+        (arguments, stride, records),
+        count,
+        0,
+        None,
+        "",
+    )
+    .ok()
+}
+
+/// [`prepare_indirect_tlas`] for a host recording directly, optionally
+/// carrying three zero group-base root constants before each dispatch
+/// (ordered against `tlas_param` so root parameter indices ascend).
+pub(crate) fn prepare_indirect_tlas_in(
+    list: &HostList,
+    handle: u64,
+    (arguments, stride, records): (u64, u32, u32),
+    count: Option<u64>,
+    tlas_param: u32,
+    base: Option<(u32, u32)>,
+    hash: &str,
+) -> Result<IndirectTlas, &'static str> {
+    let recorder = Recorder::new(list).ok_or("rt: no DXR recorder")?;
     compose(
         &recorder,
         trace_address(handle),
         (arguments, stride, records),
         count,
+        BaseLayout::for_params(tlas_param, base),
+        hash,
     )
 }
 
@@ -324,15 +510,41 @@ pub unsafe fn dispatch_indirect_tlas(
     let Some(list) = crate::list::host_list(title_list) else {
         return false;
     };
-    let Some(signature) = signature(root, &[param], INDIRECT_STRIDE) else {
+    dispatch_indirect_tlas_in(list, prepared, root, param, None)
+}
+
+/// Runs the trace commands [`prepare_indirect_tlas_in`] composed on `list`,
+/// building the command signature for `param` and optional group `base`.
+pub(crate) fn dispatch_indirect_tlas_in(
+    list: &HostList,
+    prepared: &IndirectTlas,
+    root: &ID3D12RootSignature,
+    param: u32,
+    base: Option<(u32, u32)>,
+) -> bool {
+    if prepared.base_layout != BaseLayout::for_params(param, base) {
+        return false;
+    }
+    let Some(signature) = indirect_tlas_signature(root, param, base) else {
         return false;
     };
-    list.keep(&signature);
+    dispatch_indirect_tlas_with(list, prepared, &signature);
+    true
+}
+
+/// Runs `prepared` with a command signature already built by
+/// [`indirect_tlas_signature`] matching `prepared`'s base layout.
+pub(crate) fn dispatch_indirect_tlas_with(
+    list: &HostList,
+    prepared: &IndirectTlas,
+    signature: &ID3D12CommandSignature,
+) {
+    list.keep(signature);
     // SAFETY: the list retains the composed commands, already in the
     // indirect-argument state, and their count word.
     unsafe {
         list.list.ExecuteIndirect(
-            &signature,
+            signature,
             prepared.records,
             &prepared.commands,
             COMMANDS_AT,
@@ -341,7 +553,6 @@ pub unsafe fn dispatch_indirect_tlas(
         );
     }
     list.mark_uav_dirty();
-    true
 }
 
 fn compose(
@@ -349,21 +560,48 @@ fn compose(
     address: u64,
     (arguments, stride, records): (u64, u32, u32),
     count: Option<u64>,
-) -> Option<IndirectTlas> {
-    if records == 0 || records > MAX_RECORDS || stride < 12 || !stride.is_multiple_of(4) {
-        return None;
+    base_layout: BaseLayout,
+    hash: &str,
+) -> Result<IndirectTlas, &'static str> {
+    if records == 0 || records > MAX_RECORDS {
+        return Err("rt: indirect trace records out of range");
+    }
+    if stride < 12 || !stride.is_multiple_of(4) {
+        return Err("rt: indirect trace stride unsupported");
     }
     let span = u64::from(stride) * u64::from(records - 1) + 12;
-    let args = input_range(rec.list, arguments, span, 4)?;
+    if span > u64::from(u32::MAX) {
+        return Err("rt: indirect trace records out of range");
+    }
+    let args = input_range(rec.list, arguments, span, 4)
+        .ok_or("rt: indirect trace arguments outside a host copy")?;
     let counter = match count {
-        Some(at) => Some((input_range(rec.list, at, 4, 4)?, at)),
+        Some(at) => Some((
+            input_range(rec.list, at, 4, 4)
+                .ok_or("rt: indirect trace count outside a host copy")?,
+            at,
+        )),
         None => None,
     };
-    let pass = compose_pass(rec.device)?;
-    let (tlas, mapped) = rec.list.scratch(8)?;
-    let bytes = COMMANDS_AT + u64::from(records) * u64::from(INDIRECT_STRIDE);
-    let commands = buffer(rec, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
-    bind_at_submission(rec, address, mapped as usize)?;
+    let pass = compose_pass(rec.device).ok_or("rt: no trace command pass")?;
+    let (tlas, mapped) = rec.list.scratch(8).ok_or("rt: no scratch memory")?;
+    let with_base = base_layout != BaseLayout::None;
+    let command_stride = if with_base {
+        INDIRECT_BASE_STRIDE
+    } else {
+        INDIRECT_STRIDE
+    };
+    let bytes = COMMANDS_AT + u64::from(records) * u64::from(command_stride);
+    let commands = buffer(rec, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+        .ok_or("rt: no trace command buffer")?;
+    bind_at_submission(rec, address, mapped as usize).ok_or("rt: no empty TLAS")?;
+    #[cfg(feature = "diagnostics")]
+    let clamp_gpu = reserve_clamp_slot(rec.list, hash);
+    #[cfg(not(feature = "diagnostics"))]
+    let clamp_gpu: Option<u64> = {
+        let _ = hash;
+        None
+    };
     // Both title inputs go back to the common state once, even in one
     // buffer. They need no transition to the UAV state the pass reads them
     // in: a buffer in the common state is promoted to it, and one a title
@@ -394,11 +632,21 @@ fn compose(
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     ));
     let gpu = args.gpu(arguments);
-    let shape = [records, stride, u32::from(counter.is_some())];
+    let flags = if counter.is_some() { FLAG_COUNTED } else { 0 }
+        | if with_base { FLAG_WITH_BASE } else { 0 }
+        | if clamp_gpu.is_some() { FLAG_CLAMPED } else { 0 }
+        | if base_layout == BaseLayout::BeforeTlas {
+            FLAG_BASE_FIRST
+        } else {
+            0
+        };
+    let shape = [records, stride, flags];
     #[cfg(feature = "diagnostics")]
     rec.list.note_op(|| {
         format!(
-            "host DXR trace commands: {records} records of {stride} bytes at title address              {arguments:#x}, count at {count:#x?}, TLAS at title address {address:#x}"
+            "host DXR trace commands: {records} records of {stride} bytes at title address \
+             {arguments:#x}, count at {count:#x?}, base {base_layout:?}, TLAS at title address \
+             {address:#x}"
         )
     });
     // SAFETY: each root view covers the shader's checked range. The global
@@ -406,6 +654,7 @@ fn compose(
     // arguments before the pass; the recording retains its inputs and output.
     unsafe {
         let c = &rec.commands;
+        let commands_gpu = commands.GetGPUVirtualAddress();
         if !before.is_empty() {
             c.ResourceBarrier(&before);
         }
@@ -415,14 +664,19 @@ fn compose(
         c.SetComputeRootShaderResourceView(1, tlas);
         c.SetComputeRootUnorderedAccessView(2, gpu);
         c.SetComputeRootUnorderedAccessView(3, counter.map_or(gpu, |(s, at)| s.gpu(at)));
-        c.SetComputeRootUnorderedAccessView(4, commands.GetGPUVirtualAddress());
+        c.SetComputeRootUnorderedAccessView(4, commands_gpu);
+        c.SetComputeRootUnorderedAccessView(5, clamp_gpu.unwrap_or(commands_gpu));
         c.Dispatch(records.div_ceil(64), 1, 1);
         c.ResourceBarrier(&after);
     }
     for input in &inputs {
         rec.list.keep(input);
     }
-    Some(IndirectTlas { commands, records })
+    Ok(IndirectTlas {
+        commands,
+        records,
+        base_layout,
+    })
 }
 
 fn compose_pass(
@@ -465,14 +719,14 @@ mod signature_tests {
         const CALLS: u32 = 2000;
         // Warm both paths; batches alternate their order to reduce drift.
         signature(&root, &[0], 20).unwrap();
-        make_signature(&root, &[0], 20).unwrap();
+        make_signature(&root, &[0], None, 20).unwrap();
         for batch in 0..7 {
             let mut times = [0u128; 2];
             for mode in [batch % 2, 1 - batch % 2] {
                 let start = std::time::Instant::now();
                 for _ in 0..CALLS {
                     let commands = if mode == 0 {
-                        make_signature(&root, &[0], 20)
+                        make_signature(&root, &[0], None, 20)
                     } else {
                         signature(&root, &[0], 20)
                     }
@@ -504,20 +758,33 @@ mod signature_tests {
         };
         let (root, _) = instances::compute_pass(
             device,
-            br#"[RootSignature("SRV(t0)")]
+            br#"[RootSignature("SRV(t0), RootConstants(num32BitConstants=4, b0)")]
                 [numthreads(1,1,1)] void main() {}"#,
             windows::core::s!("signature_cache_test"),
         )
         .unwrap();
         let mut cache = Signatures(VecDeque::new());
-        let first = cache.get(&root, &[0], 20).unwrap();
-        let evicted = cache.get(&root, &[0], 24).unwrap();
-        for i in 2..Signatures::LIMIT {
-            cache.get(&root, &[0], 20 + 4 * i as u32).unwrap();
+        let first = cache.get(&root, &[0], None, 20).unwrap();
+        let with_base = cache.get(&root, &[0], Some((1, 1)), 32).unwrap();
+        let with_other_base = cache.get(&root, &[0], Some((1, 0)), 32).unwrap();
+        assert_ne!(with_base.as_raw(), with_other_base.as_raw());
+        let evicted = cache.get(&root, &[0], None, 24).unwrap();
+        for i in 4..Signatures::LIMIT {
+            cache.get(&root, &[0], None, 20 + 4 * i as u32).unwrap();
         }
-        assert_eq!(cache.get(&root, &[0], 20).unwrap().as_raw(), first.as_raw());
+        assert_eq!(
+            cache.get(&root, &[0], None, 20).unwrap().as_raw(),
+            first.as_raw()
+        );
+        assert_eq!(
+            cache.get(&root, &[0], Some((1, 1)), 32).unwrap().as_raw(),
+            with_base.as_raw()
+        );
         cache
-            .get(&root, &[0], 20 + 4 * Signatures::LIMIT as u32)
+            .get(&root, &[0], None, 20 + 4 * Signatures::LIMIT as u32)
+            .unwrap();
+        cache
+            .get(&root, &[0], None, 20 + 4 * (Signatures::LIMIT as u32 + 1))
             .unwrap();
         assert_eq!(cache.0.len(), Signatures::LIMIT);
         assert!(
@@ -527,13 +794,13 @@ mod signature_tests {
                 .any(|s| s.commands.as_raw() == evicted.as_raw())
         );
         assert_ne!(
-            cache.get(&root, &[0], 24).unwrap().as_raw(),
+            cache.get(&root, &[0], None, 24).unwrap().as_raw(),
             evicted.as_raw()
         );
         assert_eq!(cache.0.len(), Signatures::LIMIT);
         crate::testgpu::expect_layer_errors(|| {
-            assert!(cache.get(&root, &[1], 20).is_none());
-            assert!(cache.get(&root, &[1], 20).is_none());
+            assert!(cache.get(&root, &[1], None, 20).is_none());
+            assert!(cache.get(&root, &[1], None, 20).is_none());
         });
         assert_eq!(
             cache.0.len(),

@@ -3085,6 +3085,118 @@ impl State {
         }
     }
 
+    /// Records an indirect trace dispatch whose single host TLAS it takes at
+    /// submission ([`State::tlas_at_submission`]): composes host indirect
+    /// commands carrying the TLAS root SRV, optional zero group-base root
+    /// constants, and clamped group counts before binding `p` and its deferred
+    /// compute roots, then executes them.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_indirect_tlas_at_submission(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        bindings: Vec<(u64, u32)>,
+        roots: Option<Vec<(u32, ComputeRoot)>>,
+        records: (u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> Result<(), &'static str> {
+        let tlases = bindings.len();
+        let done =
+            self.execute_indirect_tlas_inner(list, p, bindings, roots, records, arguments, count);
+        #[cfg(feature = "diagnostics")]
+        {
+            // Once per program and outcome: which traces run this way.
+            static SEEN: std::sync::Mutex<Vec<(String, &'static str)>> =
+                std::sync::Mutex::new(Vec::new());
+            let hash = p.stages.first().map_or("", |s| s.shader.hash.as_str());
+            let outcome = done.err().unwrap_or("ran");
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.iter().any(|(h, o)| h == hash && *o == outcome) {
+                seen.push((hash.to_owned(), outcome));
+                tracing::info!(
+                    hash,
+                    tlases,
+                    outcome,
+                    "indirect trace with its TLAS at submission"
+                );
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = tlases;
+        done
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_indirect_tlas_inner(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        bindings: Vec<(u64, u32)>,
+        roots: Option<Vec<(u32, ComputeRoot)>>,
+        (stride, max): (u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> Result<(), &'static str> {
+        let &[(handle, param)] = bindings.as_slice() else {
+            return Err("rt: an indirect trace of more than one TLAS");
+        };
+        let base = p.group_base();
+        let signature = crate::rt::indirect_tlas_signature(&p.root, param, base)
+            .ok_or("rt: no indirect trace command signature")?;
+        #[cfg(feature = "diagnostics")]
+        let hash = p.stages.first().map_or("", |s| s.shader.hash.as_str());
+        #[cfg(not(feature = "diagnostics"))]
+        let hash = "";
+        let prepared = crate::rt::prepare_indirect_tlas_in(
+            list,
+            handle,
+            (arguments, stride, max),
+            count,
+            param,
+            base,
+            hash,
+        )
+        .inspect_err(|why| {
+            once!(
+                "indirect trace refused: {why} (max {max}, stride {stride}, count {count:#x?}, arguments {arguments:#x})"
+            )
+        })?;
+        // The compose pass replaced the compute root signature and PSO.
+        self.host_roots[1] = 0;
+        self.host_pipeline = 0;
+        self.bind_pipeline(list, p, true);
+        if let Some(roots) = roots {
+            for (param, value) in roots {
+                self.bind_root(list, true, param, value);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| {
+            self.op_text(
+                format!("indirect dispatch max {max} at {arguments:#x}, TLAS at submission"),
+                true,
+            )
+        });
+        #[cfg(feature = "diagnostics")]
+        self.dump_at_submission(list, Some(arguments));
+        let _timed =
+            crate::timestamps::command(list, crate::timestamps::What::Indirect(2), Some(p));
+        if std::mem::take(&mut self.dropped_dispatch) {
+            let _ = list.take_uav_dirty();
+            // SAFETY: an open list; the barrier names no resource.
+            unsafe { list.list.ResourceBarrier(&[crate::host::uav_barrier()]) };
+        }
+        crate::rt::dispatch_indirect_tlas_with(list, &prepared, &signature);
+        // The TLAS root SRV went out as the indirect arguments' own
+        // SHADER_RESOURCE_VIEW words: what is tracked for that parameter
+        // is stale, forgotten.
+        self.host_root_args[1].retain(|(bound, _)| *bound != param);
+        list.mark_uav_dirty_for_bind();
+        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// The title's view of the structure a spliced program's walk reads at
     /// `slot`: the descriptor at its site's offset in the table bound at the
     /// root parameter whose address the site's user SGPR holds
@@ -4986,9 +5098,32 @@ impl State {
         if let Err(why) = ready {
             return fail(why);
         }
-        // A trace's TLAS taken at submission has no indirect form here yet.
-        if !std::mem::take(&mut self.tlas_at_submission).is_empty() {
-            return fail(NO_HOST_TLAS.into());
+        // A trace's TLAS taken at submission: one binding runs via host
+        // indirect commands carrying the TLAS SRV and any group base.
+        let tlas_bindings = std::mem::take(&mut self.tlas_at_submission);
+        if !tlas_bindings.is_empty() {
+            if !compute {
+                return fail(NO_HOST_TLAS.into());
+            }
+            // XTP_FRAME_PROBE: the argument records of a probed op.
+            #[cfg(feature = "diagnostics")]
+            crate::frameprobe::arguments(list, arguments, len);
+            return match self.execute_indirect_tlas_at_submission(
+                list,
+                p,
+                tlas_bindings,
+                roots,
+                (stride, max),
+                arguments,
+                count,
+            ) {
+                Ok(()) => {
+                    #[cfg(feature = "diagnostics")]
+                    meshes.ran();
+                    true
+                }
+                Err(why) => fail(why.into()),
+            };
         }
         // XTP_FRAME_PROBE: the argument records of a probed op.
         #[cfg(feature = "diagnostics")]
@@ -10263,6 +10398,203 @@ float4 ps(V v) : SV_Target { return v.color; }
             state.pending_compute.as_deref(),
             Some([(5, ComputeRoot::Srv(gpu))]) if *gpu != 0
         ));
+    }
+
+    /// An indirect spliced compute trace with a group base and one
+    /// `tlas_at_submission` binding composes host indirect commands before
+    /// binding the pipeline and deferred compute roots, gets the TLAS
+    /// published at submission, reads a zero group base, runs the GPU-written
+    /// group count (and nothing for count 0), forgets the TLAS root argument,
+    /// marks UAVs dirty, counts `DISPATCHED`, and still refuses multiple
+    /// bindings.
+    #[test]
+    fn indirect_trace_at_submission_with_group_base_runs_and_tracks_state() {
+        let test =
+            "draw::tests::indirect_trace_at_submission_with_group_base_runs_and_tracks_state";
+        let Some(_gpu) = ray_query_gpu(test) else {
+            return;
+        };
+        let dxc = std::env::var_os("XTP_PC_DXC")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                xtp_shader::emit::validator::Validator::default_path()
+                    .map(|p| p.with_file_name("dxc.exe"))
+            })
+            .expect("Windows SDK DXC for the inline ray test");
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("ray_indirect_base.dxil");
+        let compiled = std::process::Command::new(dxc)
+            .args([
+                "-T",
+                "cs_6_5",
+                "-E",
+                "main",
+                "-D",
+                "GROUP_BASE",
+                "-D",
+                "ROOT_UAV_TABLE",
+                "-Fo",
+            ])
+            .arg(&binary)
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/src/rt/ray_test.hlsl"))
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let code = std::fs::read(binary).unwrap();
+        let shader = crate::pipeline::test_shader(
+            "compute",
+            xtp_shader::emit::HostShader {
+                stage: xtp_shader::HwStage::Cs,
+                dxil: code,
+                group_base: Some(1),
+                user_data: vec![xtp_shader::emit::UserData {
+                    index: 0,
+                    slot: 0,
+                    root: RootType::Constants,
+                    dword: 0,
+                }],
+                samplers: vec![],
+                static_samplers: vec![],
+                root_cbvs: vec![],
+                root_srvs: vec![xtp_shader::emit::TLAS_REGISTER],
+                root_uavs: vec![0],
+                stride_table: false,
+                run_time_buffers: 0,
+                table_slots: Vec::new(),
+            },
+        );
+        let p = HostPipeline::new(&[shader], None).expect("compute trace pipeline with group base");
+        let (user_param, dwords) = p.stages[0].user_data.expect("user data constants");
+        assert_eq!(dwords, 4);
+        assert_eq!(p.group_base(), Some((user_param, 1)));
+        let tlas_param = p.stages[0].root_srvs[0].1;
+        let uav_param = p.stages[0].root_uavs[0].1;
+
+        // Build the TLAS in a producer list not yet submitted at record time.
+        let producer = TitleList::new();
+        let tlas = TitleBuffer::new(1024);
+        let _inputs = tlas_scene(&producer, 0., tlas.address());
+        let heap = TestHeap::views(16);
+        let title = crate::descriptor::heap(heap.0);
+        let mut srv = [0u32; 10];
+        srv[1] = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+        srv[4] = tlas.address() as u32;
+        srv[5] = (tlas.address() >> 32) as u32;
+        crate::descriptor::create_srv(std::ptr::null(), std::ptr::null(), &srv, title.start);
+
+        let list = TitleList::new();
+        let l = list.host();
+        let mut state = state(heap.0);
+        heaps(&mut state, l);
+
+        let (written_args, args) = (TitleBuffer::new(16), TitleBuffer::new(16));
+        written_args.set_words(|i| [2, 1, 1, 0][i]);
+        args.shadow();
+        assert!(crate::shadow::copy(
+            l,
+            args.address(),
+            written_args.address(),
+            12
+        ));
+        let (written_one, one_count, zero_count) = (
+            TitleBuffer::new(4),
+            TitleBuffer::new(4),
+            TitleBuffer::new(4),
+        );
+        written_one.set_words(|_| 1);
+        one_count.shadow();
+        assert!(crate::shadow::copy(
+            l,
+            one_count.address(),
+            written_one.address(),
+            4
+        ));
+
+        // Multiple TLAS bindings stay refused.
+        assert!(
+            state
+                .execute_indirect_tlas_at_submission(
+                    l,
+                    &p,
+                    vec![(title.start, tlas_param), (title.start, tlas_param)],
+                    None,
+                    (12, 1),
+                    args.address(),
+                    None,
+                )
+                .is_err()
+        );
+
+        let traced = TitleBuffer::new(96);
+        traced.set_words(|_| 77);
+        let uncounted = TitleBuffer::new(96);
+        uncounted.set_words(|_| 77);
+
+        const TAG: u32 = 0x1357_2468;
+        let dispatched_before = DISPATCHED.load(Ordering::Relaxed);
+        for (count_at, out) in [
+            (one_count.address(), &traced),
+            (zero_count.address(), &uncounted),
+        ] {
+            let shadow = out.shadow();
+            shadow.refresh(l, out.address(), 96);
+            shadow.gpu_writes(l, out.address(), 96);
+            state.pending_compute = Some(Vec::new());
+            state.defer_pso = true;
+            state.tlas_at_submission.clear();
+            state
+                .bind_tlas_view(l, title.start, tlas_param, true)
+                .unwrap();
+            let (uav_handle, _) = state.root_uav(l, out.address()).unwrap();
+            state.compute_root(l, uav_param, ComputeRoot::Table(uav_handle));
+            state.host_constants(l, true, user_param, &[TAG, 99, 88, 77]);
+            state.defer_pso = false;
+            let roots = state.pending_compute.take();
+            let bindings = std::mem::take(&mut state.tlas_at_submission);
+            assert_eq!(bindings, vec![(title.start, tlas_param)]);
+            let _ = l.take_uav_dirty();
+            assert!(
+                state
+                    .execute_indirect_tlas_at_submission(
+                        l,
+                        &p,
+                        bindings,
+                        roots,
+                        (12, 1),
+                        args.address(),
+                        Some(count_at),
+                    )
+                    .is_ok()
+            );
+            assert!(l.uav_dirty(), "indirect trace marks UAVs dirty");
+            assert!(
+                !state.host_root_args[1]
+                    .iter()
+                    .any(|&(bound, _)| bound == tlas_param),
+                "TLAS root SRV parameter is forgotten"
+            );
+            assert_eq!(state.host_roots[1], p.root.as_raw() as usize);
+            assert_eq!(state.host_pipeline, p.pso.as_raw() as usize);
+        }
+        assert_eq!(
+            DISPATCHED.load(Ordering::Relaxed) - dispatched_before,
+            2,
+            "each recorded indirect trace counts in DISPATCHED"
+        );
+
+        producer.run();
+        list.run();
+
+        let expected_group = [1, 2.0f32.to_bits(), 0, 0, TAG, 0, 0, 0];
+        let words = traced.words();
+        assert_eq!(&words[0..8], &expected_group, "group 0");
+        assert_eq!(&words[8..16], &expected_group, "group 1");
+        assert_eq!(&words[16..24], &[77; 8], "group 2 past GPU count");
+        assert_eq!(uncounted.words(), vec![77; 24], "count 0 ran nothing");
     }
 
     /// A title heap released while a list records and another made at its
