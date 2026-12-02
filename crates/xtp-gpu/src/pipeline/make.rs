@@ -1251,13 +1251,23 @@ fn worker_priority(low: bool, own: i32) -> i32 {
 }
 
 /// Sets the calling worker's priority as [`LOW_PRIORITY`] says now, if it
-/// changed since `set` (what it last set).
+/// changed since `set` (what it last set). A change Windows refuses is
+/// said once and not recorded as made, so the A/B report does not count a
+/// phase as below normal while the workers still run at the title's
+/// priority; the next call tries again.
 fn follow_priority(own: i32, set: &mut Option<bool>) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    static REFUSED: std::sync::Once = std::sync::Once::new();
     let low = LOW_PRIORITY.get();
     if *set != Some(low) {
         // SAFETY: the calling thread's pseudo handle.
-        unsafe { SetThreadPriority(GetCurrentThread(), worker_priority(low, own)) };
+        if unsafe { SetThreadPriority(GetCurrentThread(), worker_priority(low, own)) } == 0 {
+            let error = std::io::Error::last_os_error();
+            REFUSED.call_once(|| {
+                tracing::warn!(low, %error, "a pipeline worker's priority could not be changed");
+            });
+            return;
+        }
         *set = Some(low);
     }
 }
