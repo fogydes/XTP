@@ -7250,8 +7250,9 @@ mod tests {
     }
 
     /// A view heap of BTP 6's size, past the 1,000,000 slots many hosts
-    /// cap at: capped, it has 2^18 dynamic slots, all free at first; a host
-    /// that takes it whole keeps every title slot.
+    /// cap at: capped, it has 2^18 dynamic slots less the stride table's
+    /// raw views, all free at first; a host that takes it whole keeps every
+    /// title slot.
     #[test]
     fn a_heap_of_the_titles_size_keeps_its_dynamic_slots() {
         const TITLE: u32 = 1_245_184;
@@ -7259,7 +7260,14 @@ mod tests {
             return; // no host GPU
         };
         if heap.count() < TITLE {
-            assert_eq!((heap.count(), heap.dynamic), capped_split(PORTABLE_VIEWS));
+            // The stride table's raw views come out of the dynamic part.
+            let (mirrored, dynamic) = capped_split(PORTABLE_VIEWS);
+            let aliases = if crate::device::stride_table_on() {
+                ALIASES
+            } else {
+                0
+            };
+            assert_eq!((heap.count(), heap.dynamic), (mirrored, dynamic - aliases));
         } else {
             assert!(heap.dynamic >= MIN_DYNAMIC);
         }

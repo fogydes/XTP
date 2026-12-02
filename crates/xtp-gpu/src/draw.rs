@@ -8453,10 +8453,11 @@ void main(uint3 id : SV_DispatchThreadID) {{
         let got = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), slots.len() * WORDS) };
         let got = |k: usize| &got[k * WORDS..(k + 1) * WORDS];
         assert_eq!(got(0), bounded(0, 8), "scratch: zeros past 32 bytes");
-        // Its first word is the shader's (`gpu_writes`), which wrote none:
-        // the host copy keeps its zeros there.
-        let mut want = bounded((4096 + 16) / 4, 8);
-        want[0] = 0;
+        // Its first word is declared the shader's (`gpu_writes`), but no
+        // shader wrote it: the refresh at preparation, which runs before
+        // the submission's GPU work, put the title's bytes there, as
+        // console memory holds them.
+        let want = bounded((4096 + 16) / 4, 8);
         assert_eq!(got(1), want, "GPU copy: zeros past 32 bytes");
         for k in 2..5 {
             assert_eq!(got(k), [0; WORDS], "null view {k}");
