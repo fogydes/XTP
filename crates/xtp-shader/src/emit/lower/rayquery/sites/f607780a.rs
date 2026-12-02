@@ -36,6 +36,7 @@ pub(super) const SITES: (u64, &[Site]) = (
                 user_sgpr: 5,
                 offset: 0x80,
             },
+            plant: &[],
         },
         Site {
             header: 0xc30,
@@ -56,6 +57,7 @@ pub(super) const SITES: (u64, &[Site]) = (
                 user_sgpr: 5,
                 offset: 0x60,
             },
+            plant: &[],
         },
     ],
 );

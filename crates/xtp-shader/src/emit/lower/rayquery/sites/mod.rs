@@ -11,6 +11,8 @@ use super::Site;
 
 #[path = "32ed072b.rs"]
 mod p32ed072b;
+#[path = "559d9f01.rs"]
+mod p559d9f01;
 #[path = "f607780a.rs"]
 mod pf607780a;
 
@@ -19,6 +21,8 @@ mod pf607780a;
 pub(super) const SITES: &[(u64, &[Site])] = &[
     // `32ed072b9f845048`: the local lights' tiled traced shadows.
     p32ed072b::SITES,
+    // `559d9f0184e15fe3`: the local lights' checkerboard shadow mask.
+    p559d9f01::SITES,
     // `f607780aa8e502d0`: near and far shadow traces.
     pf607780a::SITES,
 ];

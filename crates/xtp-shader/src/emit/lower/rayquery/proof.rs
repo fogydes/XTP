@@ -129,6 +129,8 @@ pub(crate) struct Play {
     walk: Option<(usize, usize)>,
     /// Memory the test planted (records it controls).
     pub planted: HashMap<u64, u32>,
+    /// Memory written by stores/atomics in this play (for RMW consistency).
+    written: HashMap<u64, u32>,
     pub stores: Vec<(usize, u64, u32)>,
     pub answers: Vec<[Option<Answer>; LANES]>,
     /// The walk's t in each lane where it was left, which the query
@@ -156,6 +158,7 @@ impl Play {
             site_offsets: sites.iter().map(|s| s.header).collect(),
             walk: None,
             planted: HashMap::new(),
+            written: HashMap::new(),
             stores: Vec::new(),
             answers: vec![[None; LANES]; sites.len()],
             agreed: vec![[None; LANES]; sites.len()],
@@ -179,9 +182,6 @@ impl Play {
 
 impl Env for Play {
     fn load(&mut self, inst: &Inst, at: u64) -> Result<u32, Why> {
-        if let Some(&x) = self.planted.get(&at) {
-            return Ok(x);
-        }
         if (WORLD..self.world_end()).contains(&at) {
             let idx = ((at - WORLD) / WORLD_STRIDE) as usize;
             if at == Self::world_base(idx) + 0x30 {
@@ -197,6 +197,12 @@ impl Env for Play {
             .is_some_and(|(a, b)| (a..b).contains(&inst.machine.offset))
         {
             return Err("the walk reads memory outside its world");
+        }
+        if let Some(&x) = self.written.get(&at) {
+            return Ok(x);
+        }
+        if let Some(&x) = self.planted.get(&at) {
+            return Ok(x);
         }
         if (TABLES..TABLES + 0x40 * 0x10_0000).contains(&at) {
             let k = ((at - TABLES) / 0x10_0000) as u8;
@@ -219,6 +225,7 @@ impl Env for Play {
         if !(BUFFERS..WORLD).contains(&at) {
             return Err("a store outside the play's buffers");
         }
+        self.written.insert(at, value);
         self.stores.push((lane, at, value));
         Ok(())
     }
@@ -247,17 +254,28 @@ impl Env for Play {
             .iter()
             .position(|&o| o == site_offset)
             .ok_or("a query without a site")?;
-        let answer = self
+        let world = self
             .worlds
             .get(usize::from(tlas))
             .and_then(|w| w.as_ref())
-            .ok_or("a query without a world")?
-            .query(ray);
-        self.answers[s_idx][lane] = Some(answer);
+            .ok_or("a query without a world")?;
+        let mut answer = world.query(ray);
+        let first_hit = ray.flags & super::ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH != 0;
         let t = match self.agreed[s_idx][lane] {
-            Some(walk) if close(f32::from_bits(walk), answer.t) => f32::from_bits(walk),
-            _ => answer.t,
+            Some(walk) => {
+                let wf = f32::from_bits(walk);
+                if close(wf, answer.t) {
+                    wf
+                } else if first_hit && answer.hit && world.matches_any_hit_t(ray, wf, close) {
+                    answer.t = wf;
+                    wf
+                } else {
+                    answer.t
+                }
+            }
+            None => answer.t,
         };
+        self.answers[s_idx][lane] = Some(answer);
         Ok((answer.hit, t))
     }
 }
@@ -269,7 +287,8 @@ fn wave(p: &Program, native: &NativeProgram, seed: u64, group: u32) -> Result<Wa
     let StageIo::Cs(io) = &native.io else {
         return Err("a proof by play of a program that is not a compute program");
     };
-    if io.threads != [LANES as u32, 1, 1] {
+    let [tx, ty, tz] = io.threads;
+    if tx.saturating_mul(ty).saturating_mul(tz) != LANES as u32 {
         return Err("a proof by play of a group that is not one wave of 32");
     }
     let mut rng = Rng::new(mix(seed ^ 0x5741_5645));
@@ -305,7 +324,15 @@ fn wave(p: &Program, native: &NativeProgram, seed: u64, group: u32) -> Result<Wa
         w.s[usize::from(s)] = 0;
     }
     for k in 0..io.thread_id_vgprs() {
-        w.v[usize::from(k)] = std::array::from_fn(|l| if k == 0 { l as u32 } else { 0 });
+        w.v[usize::from(k)] = std::array::from_fn(|l| {
+            let l = l as u32;
+            match k {
+                0 => l % tx,
+                1 => (l / tx) % ty,
+                2 => l / (tx * ty),
+                _ => 0,
+            }
+        });
     }
     w.s[usize::from(EXEC)] = u32::MAX;
     w.s[usize::from(EXEC) + 1] = 0;
@@ -729,6 +756,22 @@ impl<'a> Prover<'a> {
 
     /// Plays the proof's worlds.
     pub fn prove(&self) -> Result<Report, Failure> {
+        let mut plant = HashMap::new();
+        for site in self.sites {
+            for p in site.plant {
+                let at = Play::buffer(p.buffer.user_sgpr, u32::from(p.buffer.offset))
+                    + u64::from(p.offset);
+                if p.offset >= 0x400_0000 || !(BUFFERS..WORLD).contains(&at) {
+                    return Err(Failure {
+                        seed: 0,
+                        offset: site.header,
+                        why: "a planted buffer word outside the play's buffers",
+                        detail: format!("{at:#x}"),
+                    });
+                }
+                plant.insert(at, p.word);
+            }
+        }
         let mut report = Report::default();
         let mut misses = 0;
         for seed in 0..WORLDS {
@@ -738,13 +781,9 @@ impl<'a> Prover<'a> {
                 _ => Root::Box,
             };
             let group = (mix(seed) % 64) as u32;
-            let played = self.play_with(
-                seed,
-                group,
-                root,
-                &HashMap::new(),
-                &mut |site, rays, rng| world::around(rays, root, u32::from(site.mask), rng),
-            )?;
+            let played = self.play_with(seed, group, root, &plant, &mut |site, rays, rng| {
+                world::around(rays, root, u32::from(site.mask), rng)
+            })?;
             let before = report.lanes - report.hits;
             self.compare(seed, &played, &mut report)?;
             misses += report.lanes - report.hits - before;

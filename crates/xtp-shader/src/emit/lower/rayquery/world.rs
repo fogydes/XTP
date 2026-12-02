@@ -291,9 +291,8 @@ impl World {
     /// and facing rounding decides.
     pub fn query(&self, ray: &QueryRay) -> Answer {
         let (t_min, t_max) = (f64::from(ray.t_min), f64::from(ray.t_max));
-        let (o, d) = (wide(ray.origin), wide(ray.direction));
-        let cull_back = ray.flags & ray_flags::CULL_BACK_FACING_TRIANGLES != 0;
-        let cull_front = ray.flags & ray_flags::CULL_FRONT_FACING_TRIANGLES != 0;
+        let first_hit = ray.flags & ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH != 0;
+        let (candidates, along) = self.candidates(ray);
         if self.root == Root::Empty {
             return Answer {
                 hit: false,
@@ -302,7 +301,64 @@ impl World {
                 fragile: false,
             };
         }
-        // The triangles the ray may hit, by t: (t, inside, grazing).
+        let best = candidates
+            .iter()
+            .filter(|c| c.1 && c.0 > t_min && c.0 < t_max)
+            .map(|c| c.0)
+            .reduce(f64::min);
+        // The nearest hit no rounding takes away: not at an end of the ray,
+        // and not grazing an edge. What lies past it changes nothing for
+        // closest-hit queries; for first-hit queries any boundary or grazing
+        // candidate could be visited first.
+        let clear = candidates
+            .iter()
+            .filter(|c| c.1 && !c.2 && c.0 > t_min && c.0 < t_max)
+            .filter(|c| !near(c.0, t_min) && !near(c.0, t_max))
+            .map(|c| c.0)
+            .reduce(f64::min);
+        let before_clear = |t: f64| first_hit || clear.is_none_or(|b| t < b || near(t, b));
+        let edge = candidates
+            .iter()
+            .filter(|c| c.1)
+            .any(|c| near(c.0, t_min) || (near(c.0, t_max) && (first_hit || clear.is_none())));
+        let fragile = along || candidates.iter().any(|c| c.2 && before_clear(c.0));
+        Answer {
+            hit: best.is_some(),
+            t: best.map_or(ray.t_max, |t| t as f32),
+            edge,
+            fragile,
+        }
+    }
+
+    /// Whether `walk_t` matches any valid candidate hit of `ray` (within
+    /// `close`), for `RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH` queries where
+    /// DXR may commit any unculled, mask-matching triangle in `(t_min, t_max)`.
+    pub fn matches_any_hit_t(
+        &self,
+        ray: &QueryRay,
+        walk_t: f32,
+        close: impl Fn(f32, f32) -> bool,
+    ) -> bool {
+        if self.root == Root::Empty {
+            return false;
+        }
+        let (t_min, t_max) = (f64::from(ray.t_min), f64::from(ray.t_max));
+        let (candidates, _) = self.candidates(ray);
+        candidates
+            .iter()
+            .any(|c| c.1 && c.0 > t_min && c.0 < t_max && close(walk_t, c.0 as f32))
+    }
+
+    /// The triangles `ray` may hit, by `(t, inside, grazing)`, and whether any
+    /// triangle's plane ran nearly parallel to the ray.
+    fn candidates(&self, ray: &QueryRay) -> (Vec<(f64, bool, bool)>, bool) {
+        let (t_min, t_max) = (f64::from(ray.t_min), f64::from(ray.t_max));
+        let (o, d) = (wide(ray.origin), wide(ray.direction));
+        let cull_back = ray.flags & ray_flags::CULL_BACK_FACING_TRIANGLES != 0;
+        let cull_front = ray.flags & ray_flags::CULL_FRONT_FACING_TRIANGLES != 0;
+        if self.root == Root::Empty {
+            return (Vec::new(), false);
+        }
         let mut candidates: Vec<(f64, bool, bool)> = Vec::new();
         let mut along = false;
         for inst in &self.instances {
@@ -333,31 +389,7 @@ impl World {
                 }
             }
         }
-        let best = candidates
-            .iter()
-            .filter(|c| c.1 && c.0 > t_min && c.0 < t_max)
-            .map(|c| c.0)
-            .reduce(f64::min);
-        // The nearest hit no rounding takes away: not at an end of the ray,
-        // and not grazing an edge. What lies past it changes nothing.
-        let clear = candidates
-            .iter()
-            .filter(|c| c.1 && !c.2 && c.0 > t_min && c.0 < t_max)
-            .filter(|c| !near(c.0, t_min) && !near(c.0, t_max))
-            .map(|c| c.0)
-            .reduce(f64::min);
-        let before_clear = |t: f64| clear.is_none_or(|b| t < b || near(t, b));
-        let edge = candidates
-            .iter()
-            .filter(|c| c.1)
-            .any(|c| near(c.0, t_min) || (near(c.0, t_max) && clear.is_none()));
-        let fragile = along || candidates.iter().any(|c| c.2 && before_clear(c.0));
-        Answer {
-            hit: best.is_some(),
-            t: best.map_or(ray.t_max, |t| t as f32),
-            edge,
-            fragile,
-        }
+        (candidates, along)
     }
 }
 

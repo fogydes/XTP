@@ -15,7 +15,7 @@
 //! Out-of-bounds buffer reads, unaligned LDS addresses and the like are not
 //! modelled: they fail the play.
 
-use crate::gfx10::{Fields, NULL, Operand, Valu};
+use crate::gfx10::{Dpp, Fields, NULL, Operand, Valu};
 use crate::ir::{EXEC, Exit, Inst, Program, VCC};
 
 use super::{Kind, Query, Why};
@@ -122,6 +122,10 @@ enum Op {
     /// `s_cmpk_*`, the immediate sign-extended or not.
     CompareK(fn(u32, u32) -> bool, bool),
     MoveK,
+    AddK,
+    MulK,
+    SetReg,
+    BitSet(bool),
     /// `s_lshl_b64`, `s_lshr_b64`: a 64-bit source shifted.
     Shift64(fn(u64, u32) -> u64),
     Move64,
@@ -133,12 +137,17 @@ enum Op {
         store: bool,
         format: bool,
     },
+    BufferAtomic(AtomicOp),
     Global {
         store: bool,
     },
     Lds(Lds),
     Bvh {
         bits64: bool,
+    },
+    Image {
+        store: bool,
+        sample: bool,
     },
     Query,
     Int1(Int1),
@@ -149,14 +158,19 @@ enum Op {
     Float3(Float3),
     /// `v_fmac_f32`: the destination is the addend.
     Fmac,
+    /// `v_mac_f32`: non-fused multiply-accumulate into the destination.
+    Mac,
     FmaMix,
+    FmaMixF16(bool),
     F32FromF16,
     IntCompare(fn(u32, u32) -> bool, bool),
     FloatCompare(fn(f32, f32) -> bool, bool),
+    Float16Compare(fn(f32, f32) -> bool, bool),
     Cndmask,
     ReadFirstLane,
     ReadLane,
     WriteLane,
+    PermLane16(bool),
     MbcntLo,
     MbcntHi,
     AddCarry,
@@ -165,10 +179,18 @@ enum Op {
 }
 
 #[derive(Clone, Copy)]
+enum AtomicOp {
+    Add,
+    Umax,
+}
+
+#[derive(Clone, Copy)]
 enum Lds {
     Read,
+    ReadU16,
     Read2,
     Write,
+    WriteB16,
     Write2,
     Exchange,
 }
@@ -261,13 +283,16 @@ fn op(inst: &Inst) -> Result<Op, Why> {
     }
     let op = match &inst.fields {
         Fields::Sopp { .. } => match name {
-            "s_branch" | "s_endpgm" | "s_barrier" | "s_code_end" => Op::Nop,
+            "s_branch" | "s_endpgm" | "s_barrier" | "s_code_end" | "s_inst_prefetch" => Op::Nop,
             "s_cbranch_scc0" | "s_cbranch_scc1" | "s_cbranch_vccz" | "s_cbranch_vccnz"
             | "s_cbranch_execz" | "s_cbranch_execnz" => Op::Branch,
             _ => return Err(none),
         },
         Fields::Sop { imm: Some(_), .. } => match name {
             "s_movk_i32" => Op::MoveK,
+            "s_addk_i32" => Op::AddK,
+            "s_mulk_i32" => Op::MulK,
+            "s_setreg_imm32_b32" => Op::SetReg,
             _ => {
                 let (Some(rest), Some(signed)) =
                     (name.strip_prefix("s_cmpk_"), Some(name.ends_with("_i32")))
@@ -315,6 +340,8 @@ fn op(inst: &Inst) -> Result<Op, Why> {
                 store: true,
                 format: true,
             },
+            "buffer_atomic_add" => Op::BufferAtomic(AtomicOp::Add),
+            "buffer_atomic_umax" => Op::BufferAtomic(AtomicOp::Umax),
             _ => return Err(none),
         },
         Fields::Flat { .. } => match name {
@@ -330,14 +357,28 @@ fn op(inst: &Inst) -> Result<Op, Why> {
         },
         Fields::Ds { .. } => Op::Lds(match name {
             "ds_read_b32" => Lds::Read,
+            "ds_read_u16" => Lds::ReadU16,
             "ds_read2_b32" => Lds::Read2,
             "ds_write_b32" => Lds::Write,
+            "ds_write_b16" => Lds::WriteB16,
             "ds_write2_b32" => Lds::Write2,
             "ds_wrxchg_rtn_b32" => Lds::Exchange,
             _ => return Err(none),
         }),
         Fields::Image { .. } if name == "image_bvh_intersect_ray" => Op::Bvh { bits64: false },
         Fields::Image { .. } if name == "image_bvh64_intersect_ray" => Op::Bvh { bits64: true },
+        Fields::Image { .. } if name == "image_load" => Op::Image {
+            store: false,
+            sample: false,
+        },
+        Fields::Image { .. } if name == "image_sample_lz" => Op::Image {
+            store: false,
+            sample: true,
+        },
+        Fields::Image { .. } if name == "image_store" => Op::Image {
+            store: true,
+            sample: false,
+        },
         Fields::Valu(_) => vector_op(name).ok_or(none)?,
         _ => return Err(none),
     };
@@ -433,6 +474,17 @@ fn scalar_op(name: &str) -> Option<Op> {
         "s_sext_i32_i8" => one(|a| (i32::from(a as i8) as u32, None)),
         "s_sext_i32_i16" => one(|a| (i32::from(a as i16) as u32, None)),
         "s_abs_i32" => one(|a| nz((a as i32).unsigned_abs())),
+        "s_wqm_b32" => one(|a| {
+            let mut r = 0u32;
+            for q in 0..8 {
+                if (a >> (4 * q)) & 0xF != 0 {
+                    r |= 0xF << (4 * q);
+                }
+            }
+            nz(r)
+        }),
+        "s_bitset0_b32" => Some(Op::BitSet(false)),
+        "s_bitset1_b32" => Some(Op::BitSet(true)),
         "s_lshl_b64" => Some(Op::Shift64(|a, b| a << (b & 63))),
         "s_lshr_b64" => Some(Op::Shift64(|a, b| a >> (b & 63))),
         "s_mov_b64" => Some(Op::Move64),
@@ -461,6 +513,7 @@ fn vector_op(name: &str) -> Option<Op> {
         return match ty {
             "u32" | "i32" => Some(Op::IntCompare(int_compare(cmp, ty == "i32")?, x)),
             "f32" => Some(Op::FloatCompare(float_compare(cmp)?, x)),
+            "f16" => Some(Op::Float16Compare(float_compare(cmp)?, x)),
             _ => None,
         };
     }
@@ -471,6 +524,9 @@ fn vector_op(name: &str) -> Option<Op> {
         "v_cvt_f32_u32" => Op::Int1(|a| (a as f32).to_bits()),
         "v_cvt_f32_i32" => Op::Int1(|a| (a as i32 as f32).to_bits()),
         "v_cvt_f32_ubyte0" => Op::Int1(|a| f32::from(a as u8).to_bits()),
+        "v_cvt_f32_ubyte1" => Op::Int1(|a| f32::from((a >> 8) as u8).to_bits()),
+        "v_cvt_f32_ubyte2" => Op::Int1(|a| f32::from((a >> 16) as u8).to_bits()),
+        "v_cvt_f32_ubyte3" => Op::Int1(|a| f32::from((a >> 24) as u8).to_bits()),
         "v_cvt_u32_f32" => Op::Int1(|a| f32::from_bits(a) as u32),
         "v_cvt_i32_f32" => Op::Int1(|a| f32::from_bits(a) as i32 as u32),
         "v_add_nc_u32" => Op::Int2(|a, b| a.wrapping_add(b)),
@@ -519,6 +575,10 @@ fn vector_op(name: &str) -> Option<Op> {
         "v_rcp_f32" | "v_rcp_iflag_f32" => Op::Float1(|a| 1.0 / a),
         "v_rsq_f32" => Op::Float1(|a| (1.0 / f64::from(a).sqrt()) as f32),
         "v_sqrt_f32" => Op::Float1(f32::sqrt),
+        "v_log_f32" => Op::Float1(f32::log2),
+        "v_exp_f32" => Op::Float1(f32::exp2),
+        "v_sin_f32" => Op::Float1(|a| (a * std::f32::consts::TAU).sin()),
+        "v_cos_f32" => Op::Float1(|a| (a * std::f32::consts::TAU).cos()),
         "v_floor_f32" => Op::Float1(f32::floor),
         "v_ceil_f32" => Op::Float1(f32::ceil),
         "v_trunc_f32" => Op::Float1(f32::trunc),
@@ -532,16 +592,22 @@ fn vector_op(name: &str) -> Option<Op> {
         "v_min_f32" => Op::Float2(f32::min),
         "v_max_f32" => Op::Float2(f32::max),
         "v_fma_f32" => Op::Float3(f32::mul_add),
+        "v_mad_f32" => Op::Float3(|a, b, c| a * b + c),
         "v_min3_f32" => Op::Float3(|a, b, c| a.min(b).min(c)),
         "v_max3_f32" => Op::Float3(|a, b, c| a.max(b).max(c)),
         "v_med3_f32" => Op::Float3(med3),
         "v_fmac_f32" => Op::Fmac,
+        "v_mac_f32" => Op::Mac,
         "v_fma_mix_f32" => Op::FmaMix,
+        "v_fma_mixlo_f16" => Op::FmaMixF16(false),
+        "v_fma_mixhi_f16" => Op::FmaMixF16(true),
         "v_cvt_f32_f16" => Op::F32FromF16,
         "v_cndmask_b32" => Op::Cndmask,
         "v_readfirstlane_b32" => Op::ReadFirstLane,
         "v_readlane_b32" => Op::ReadLane,
         "v_writelane_b32" => Op::WriteLane,
+        "v_permlane16_b32" => Op::PermLane16(false),
+        "v_permlanex16_b32" => Op::PermLane16(true),
         "v_mbcnt_lo_u32_b32" => Op::MbcntLo,
         "v_mbcnt_hi_u32_b32" => Op::MbcntHi,
         "v_add_co_u32" | "v_add_co_ci_u32" => Op::AddCarry,
@@ -566,6 +632,41 @@ pub(super) fn f16_to_f32(h: u16, keep_denormals: bool) -> f32 {
     }
 }
 
+/// An f32 rounded to IEEE-754 binary16 (round to nearest even).
+fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x007F_FFFF;
+    if exp == 255 {
+        return sign | 0x7C00 | if frac != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7C00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let mant = frac | 0x0080_0000;
+        let shift = (14 - e) as u32;
+        let mut h = mant >> shift;
+        let rem = mant & ((1 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        if rem > half || (rem == half && (h & 1) != 0) {
+            h += 1;
+        }
+        return sign | h as u16;
+    }
+    let mut h = ((e as u32) << 10) | (frac >> 13);
+    let rem = frac & 0x1FFF;
+    if rem > 0x1000 || (rem == 0x1000 && (h & 1) != 0) {
+        h += 1;
+    }
+    sign | h as u16
+}
+
 /// The machine for one program.
 pub(super) struct Machine<'a> {
     p: &'a Program,
@@ -575,11 +676,15 @@ pub(super) struct Machine<'a> {
     mode: u8,
 }
 
-/// A float result's modifiers: clamp, and output modifiers refused.
+/// A float result's modifiers: output multiplier, then clamp.
 fn modifiers_out(v: &Valu, x: f32) -> Result<f32, Why> {
-    if v.omod != 0 {
-        return Err("an output modifier in the play");
-    }
+    let x = match v.omod {
+        0 => x,
+        1 => x * 2.0,
+        2 => x * 4.0,
+        3 => x * 0.5,
+        _ => return Err("an output modifier in the play"),
+    };
     Ok(if v.clamp {
         if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) }
     } else {
@@ -734,10 +839,47 @@ impl<'a> Machine<'a> {
         }
     }
 
-    /// Source `i` of VALU `v` in lane `l`, its SDWA selection applied.
+    /// Source `i` of VALU `v` in lane `l`, its DPP/SDWA selection applied.
     fn src(&self, w: &Wave, v: &Valu, i: usize, l: usize) -> Result<u32, Why> {
         let op = v.src.get(i).ok_or("a missing source")?;
-        let x = self.lane(w, op, l)?;
+        let x = if i == 0
+            && let Some(dpp) = v.dpp
+        {
+            match dpp {
+                Dpp::Lanes { sel, fi } => {
+                    let pick = ((sel >> (3 * (l & 7))) & 7) as usize;
+                    let src_l = (l & !7) | pick;
+                    if fi || (w.exec() >> src_l & 1 != 0) {
+                        self.lane(w, op, src_l)?
+                    } else {
+                        0
+                    }
+                }
+                Dpp::Row {
+                    ctrl,
+                    row_mask: 0xF,
+                    bank_mask: 0xF,
+                    bound_ctrl,
+                    fi,
+                } => {
+                    let src_l = match ctrl {
+                        0x140 => l ^ 15,
+                        0x141 => l ^ 7,
+                        _ => return Err("a DPP operand in the play"),
+                    };
+                    if fi || (w.exec() >> src_l & 1 != 0) {
+                        self.lane(w, op, src_l)?
+                    } else if bound_ctrl {
+                        0
+                    } else {
+                        return Err("a DPP inactive lane without bound_ctrl in the play");
+                    }
+                }
+                _ => return Err("a DPP operand in the play"),
+            }
+        } else {
+            self.lane(w, op, l)?
+        };
         Ok(match (&v.sdwa, i) {
             (Some(s), 0 | 1) => {
                 let (sel, sext) = (s.src_sel[i], s.sext >> i & 1 != 0);
@@ -856,6 +998,9 @@ impl<'a> Machine<'a> {
             (Fields::Buffer { .. }, Op::Buffer { store, format }) => {
                 self.buffer(w, env, inst, store, format)
             }
+            (Fields::Buffer { .. }, Op::BufferAtomic(atomic)) => {
+                self.buffer_atomic(w, env, inst, atomic)
+            }
             (
                 Fields::Flat {
                     dst,
@@ -903,6 +1048,9 @@ impl<'a> Machine<'a> {
             }
             (Fields::Ds { .. }, Op::Lds(kind)) => self.lds(w, inst, kind),
             (Fields::Image { .. }, Op::Bvh { bits64 }) => self.bvh(w, env, inst, bits64),
+            (Fields::Image { .. }, Op::Image { store, sample }) => {
+                self.image(w, env, inst, store, sample)
+            }
             _ => Err("an instruction the proof by play has no model of"),
         }
     }
@@ -957,6 +1105,34 @@ impl<'a> Machine<'a> {
                 let imm = imm.ok_or("a missing immediate")?;
                 put(w, i32::from(imm as i16) as u32)?;
             }
+            Op::AddK => {
+                let imm = imm.ok_or("a missing immediate")?;
+                let old = self.scalar(w, dst.ok_or("a missing destination")?)?;
+                let (r, o) = (old as i32).overflowing_add(i32::from(imm as i16));
+                put(w, r as u32)?;
+                w.scc = o;
+            }
+            Op::MulK => {
+                let imm = imm.ok_or("a missing immediate")?;
+                let old = self.scalar(w, dst.ok_or("a missing destination")?)?;
+                put(w, old.wrapping_mul(i32::from(imm as i16) as u32))?;
+            }
+            Op::SetReg => {
+                // Allow MODE rounding writes that keep round-to-nearest-even (0).
+                let hwreg = imm.ok_or("a missing hwreg")?;
+                let id = hwreg & 0x3F;
+                let offset = (hwreg >> 6) & 0x1F;
+                let size = ((hwreg >> 11) & 0x1F) + 1;
+                let val = s(0)?;
+                if id != 1 || offset + size > 4 || val != 0 {
+                    return Err("an instruction the proof by play has no model of");
+                }
+            }
+            Op::BitSet(set) => {
+                let old = self.scalar(w, dst.ok_or("a missing destination")?)?;
+                let bit = 1u32 << (s(0)? & 31);
+                put(w, if set { old | bit } else { old & !bit })?;
+            }
             Op::Shift64(f) => {
                 let a = self.scalar64(w, src.first().ok_or("a missing scalar source")?)?;
                 let r = f(a, s(1)?);
@@ -991,9 +1167,6 @@ impl<'a> Machine<'a> {
     }
 
     fn valu(&self, w: &mut Wave, v: &Valu, op: Op) -> Result<(), Why> {
-        if v.dpp.is_some() {
-            return Err("a DPP operand in the play");
-        }
         if v.sdwa.is_some_and(|s| s.dst_sel != 6) {
             return Err("an SDWA destination selection in the play");
         }
@@ -1003,14 +1176,29 @@ impl<'a> Machine<'a> {
                 | Op::Float2(_)
                 | Op::Float3(_)
                 | Op::Fmac
+                | Op::Mac
                 | Op::FmaMix
+                | Op::FmaMixF16(_)
                 | Op::F32FromF16
                 | Op::FloatCompare(..)
+                | Op::Float16Compare(..)
         );
-        if !float && (v.neg != 0 || v.abs != 0 || v.clamp || v.omod != 0) {
+        let mod_src_only = matches!(op, Op::Cndmask);
+        if (!float && !mod_src_only && (v.neg != 0 || v.abs != 0))
+            || (!float && (v.clamp || v.omod != 0))
+        {
             return Err("a float modifier on an integer operation in the play");
         }
-        if v.opsel != 0 && !matches!(op, Op::FmaMix | Op::F32FromF16) {
+        if v.opsel != 0
+            && !matches!(
+                op,
+                Op::FmaMix
+                    | Op::FmaMixF16(_)
+                    | Op::F32FromF16
+                    | Op::Float16Compare(..)
+                    | Op::PermLane16(_)
+            )
+        {
             return Err("an operand half selection in the play");
         }
         let exec = w.exec();
@@ -1038,21 +1226,32 @@ impl<'a> Machine<'a> {
                 );
                 Ok(u64::from(m.fout(v, f(a, b, c))?))
             }),
-            Op::Fmac => self.each(w, v, |m, w, l| {
+            Op::Fmac | Op::Mac => self.each(w, v, |m, w, l| {
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("an FMAC without a VGPR destination");
                 };
-                let c = m.flush(f32::from_bits(w.v[usize::from(reg)][l]), true);
+                let mut c = m.flush(f32::from_bits(w.v[usize::from(reg)][l]), true);
+                if v.abs >> 2 & 1 != 0 {
+                    c = c.abs();
+                }
+                if v.neg >> 2 & 1 != 0 {
+                    c = -c;
+                }
                 let (a, b) = (m.fsrc(w, v, 0, l)?, m.fsrc(w, v, 1, l)?);
-                Ok(u64::from(m.fout(v, a.mul_add(b, c))?))
+                let r = if matches!(op, Op::Fmac) {
+                    a.mul_add(b, c)
+                } else {
+                    a * b + c
+                };
+                Ok(u64::from(m.fout(v, r)?))
             }),
-            Op::FmaMix => self.each(w, v, |m, w, l| {
+            Op::FmaMix | Op::FmaMixF16(_) => self.each(w, v, |m, w, l| {
                 let mut x = [0f32; 3];
                 for (i, x) in x.iter_mut().enumerate() {
-                    let op = v.src.get(i).ok_or("a missing source")?;
-                    let raw = m.lane(w, op, l)?;
+                    let op_src = v.src.get(i).ok_or("a missing source")?;
+                    let raw = m.lane(w, op_src, l)?;
                     *x = if v.opsel_hi >> i & 1 != 0 {
-                        if matches!(op, Operand::Const(c) if *c != 128) {
+                        if matches!(op_src, Operand::Const(c) if *c != 128) {
                             return Err("an f16 constant in the play");
                         }
                         let half = if v.opsel >> i & 1 != 0 {
@@ -1071,7 +1270,24 @@ impl<'a> Machine<'a> {
                         *x = -*x;
                     }
                 }
-                Ok(u64::from(m.fout(v, x[0].mul_add(x[1], x[2]))?))
+                let r = modifiers_out(v, x[0].mul_add(x[1], x[2]))?;
+                match op {
+                    Op::FmaMix => Ok(u64::from(m.flush(r, false).to_bits())),
+                    Op::FmaMixF16(hi) => {
+                        let Some(Operand::Vector { reg, .. }) = v.dst else {
+                            return Err("a mixed-precision result without a VGPR destination");
+                        };
+                        let old = w.v[usize::from(reg)][l];
+                        let h = u32::from(f32_to_f16(r));
+                        let out = if hi {
+                            (old & 0x0000_FFFF) | (h << 16)
+                        } else {
+                            (old & 0xFFFF_0000) | h
+                        };
+                        Ok(u64::from(out))
+                    }
+                    _ => unreachable!(),
+                }
             }),
             Op::F32FromF16 => self.each(w, v, |m, w, l| {
                 let raw = m.src(w, v, 0, l)?;
@@ -1099,13 +1315,56 @@ impl<'a> Machine<'a> {
                 }
                 self.compare(w, v, mask, x)
             }
+            Op::Float16Compare(f, x) => {
+                let keep = self.mode & 0x40 != 0;
+                let mut mask = 0;
+                for l in lanes(exec) {
+                    let h = |i: usize| -> Result<f32, Why> {
+                        let op_src = v.src.get(i).ok_or("a missing source")?;
+                        let mut y = match *op_src {
+                            Operand::Const(128) => 0.0,
+                            Operand::Const(240) => 0.5,
+                            Operand::Const(241) => -0.5,
+                            Operand::Const(242) => 1.0,
+                            Operand::Const(243) => -1.0,
+                            Operand::Const(244) => 2.0,
+                            Operand::Const(245) => -2.0,
+                            Operand::Const(246) => 4.0,
+                            Operand::Const(247) => -4.0,
+                            Operand::Const(_) => return Err("an f16 constant in the play"),
+                            _ => {
+                                let raw = self.src(w, v, i, l)?;
+                                let half = if v.opsel >> i & 1 != 0 {
+                                    raw >> 16
+                                } else {
+                                    raw
+                                };
+                                f16_to_f32(half as u16, keep)
+                            }
+                        };
+                        if v.abs >> i & 1 != 0 {
+                            y = y.abs();
+                        }
+                        if v.neg >> i & 1 != 0 {
+                            y = -y;
+                        }
+                        Ok(y)
+                    };
+                    mask |= u32::from(f(h(0)?, h(1)?)) << l;
+                }
+                self.compare(w, v, mask, x)
+            }
             Op::Cndmask => self.each(w, v, |m, w, l| {
                 let mask = m.lane(w, v.src.get(2).ok_or("a missing mask")?, l)?;
                 let k = if mask >> l & 1 != 0 { 1 } else { 0 };
-                if v.neg != 0 || v.abs != 0 {
-                    return Err("a float modifier on a lane select in the play");
+                let mut x = m.src(w, v, k, l)?;
+                if v.abs >> k & 1 != 0 {
+                    x &= 0x7FFF_FFFF;
                 }
-                Ok(u64::from(m.src(w, v, k, l)?))
+                if v.neg >> k & 1 != 0 {
+                    x ^= 0x8000_0000;
+                }
+                Ok(u64::from(x))
             }),
             Op::ReadFirstLane => {
                 let l = lanes(exec).next().unwrap_or(0);
@@ -1121,6 +1380,30 @@ impl<'a> Machine<'a> {
                 let x = self.scalar(w, v.src.first().ok_or("a missing source")?)?;
                 let l = (self.scalar(w, v.src.get(1).ok_or("a missing lane")?)? & 31) as usize;
                 Self::write_lane(w, v, l, u64::from(x))
+            }
+            Op::PermLane16(cross) => {
+                let fetch_inactive = v.opsel & 1 != 0;
+                let bound_ctrl = v.opsel & 2 != 0;
+                let lo = self.scalar(w, v.src.get(1).ok_or("a missing source")?)?;
+                let hi = self.scalar(w, v.src.get(2).ok_or("a missing source")?)?;
+                self.each(w, v, |m, w, l| {
+                    let pos = l & 15;
+                    let packed = if pos < 8 { lo } else { hi };
+                    let pick = ((packed >> (4 * (pos & 7))) & 15) as usize;
+                    let row = (l & !15) ^ if cross { 16 } else { 0 };
+                    let src_l = row | pick;
+                    let val = if fetch_inactive || (exec >> src_l & 1 != 0) {
+                        m.lane(w, v.src.first().ok_or("a missing source")?, src_l)?
+                    } else if bound_ctrl {
+                        0
+                    } else {
+                        let Some(Operand::Vector { reg, .. }) = v.dst else {
+                            return Err("a permlane without a VGPR destination");
+                        };
+                        w.v[usize::from(reg)][l]
+                    };
+                    Ok(u64::from(val))
+                })
             }
             Op::MbcntLo => self.each(w, v, |m, w, l| {
                 let below = (1u64 << l) as u32 - 1;
@@ -1288,23 +1571,47 @@ impl<'a> Machine<'a> {
             let address = w.v[usize::from(a)][l];
             match kind {
                 Lds::Read => {
-                    let x = w.lds[at(address, single)?];
-                    w.v[reg(dst.as_ref())?][l] = x;
+                    let k = at(address, single)?;
+                    w.v[reg(dst.as_ref())?][l] = w.lds[k];
+                }
+                Lds::ReadU16 => {
+                    let byte_at = address.wrapping_add(single) as usize;
+                    if !byte_at.is_multiple_of(2) || byte_at / 4 >= size {
+                        return Err("an LDS access out of bounds or unaligned in the play");
+                    }
+                    let word = w.lds[byte_at / 4];
+                    let half = if byte_at & 2 != 0 { word >> 16 } else { word } & 0xFFFF;
+                    w.v[reg(dst.as_ref())?][l] = half;
                 }
                 Lds::Read2 => {
-                    let (x, y) = (w.lds[at(address, o0)?], w.lds[at(address, o1)?]);
+                    let (k0, k1) = (at(address, o0)?, at(address, o1)?);
                     let r = reg(dst.as_ref())?;
-                    w.v[r][l] = x;
-                    w.v[r + 1][l] = y;
+                    w.v[r][l] = w.lds[k0];
+                    w.v[r + 1][l] = w.lds[k1];
                 }
                 Lds::Write => {
                     let x = w.v[reg(data.first())?][l];
-                    w.lds[at(address, single)?] = x;
+                    let k = at(address, single)?;
+                    w.lds[k] = x;
+                }
+                Lds::WriteB16 => {
+                    let byte_at = address.wrapping_add(single) as usize;
+                    if !byte_at.is_multiple_of(2) || byte_at / 4 >= size {
+                        return Err("an LDS access out of bounds or unaligned in the play");
+                    }
+                    let x = w.v[reg(data.first())?][l] & 0xFFFF;
+                    let slot = &mut w.lds[byte_at / 4];
+                    if byte_at & 2 != 0 {
+                        *slot = (*slot & 0x0000_FFFF) | (x << 16);
+                    } else {
+                        *slot = (*slot & 0xFFFF_0000) | x;
+                    }
                 }
                 Lds::Write2 => {
                     let (x, y) = (w.v[reg(data.first())?][l], w.v[reg(data.get(1))?][l]);
-                    w.lds[at(address, o0)?] = x;
-                    w.lds[at(address, o1)?] = y;
+                    let (k0, k1) = (at(address, o0)?, at(address, o1)?);
+                    w.lds[k0] = x;
+                    w.lds[k1] = y;
                 }
                 Lds::Exchange => {
                     let x = w.v[reg(data.first())?][l];
@@ -1312,6 +1619,138 @@ impl<'a> Machine<'a> {
                     let old = std::mem::replace(&mut w.lds[k], x);
                     w.v[reg(dst.as_ref())?][l] = old;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn buffer_atomic(
+        &self,
+        w: &mut Wave,
+        env: &mut impl Env,
+        inst: &Inst,
+        atomic: AtomicOp,
+    ) -> Result<(), Why> {
+        let Fields::Buffer {
+            data: Some(Operand::Vector { reg, dwords: 1 }),
+            addr: Operand::Vector { reg: a, .. },
+            rsrc: Operand::Scalar { code, .. },
+            soffset,
+            offset,
+            offen,
+            idxen,
+            format: None,
+            lds: false,
+            tfe: false,
+            cache,
+        } = inst.fields
+        else {
+            return Err("a buffer atomic the play has no model of");
+        };
+        let d: [u32; 4] = std::array::from_fn(|k| w.s[usize::from(code) + k]);
+        let base = u64::from(d[0]) | u64::from(d[1] & 0xFFFF) << 32;
+        let stride = u64::from(d[1] >> 16 & 0x3FFF);
+        let records = u64::from(d[2]);
+        let soffset = u64::from(self.scalar(w, &soffset)?);
+        for l in lanes(w.exec()) {
+            let a = usize::from(a);
+            let index = if idxen { u64::from(w.v[a][l]) } else { 0 };
+            let voffset = match (idxen, offen) {
+                (true, true) => u64::from(w.v[a + 1][l]),
+                (false, true) => u64::from(w.v[a][l]),
+                _ => 0,
+            };
+            let off = voffset + soffset + u64::from(offset);
+            let inside = if stride != 0 && idxen {
+                index < records
+            } else {
+                off + 4 <= records
+            };
+            if !inside {
+                if cache.glc {
+                    w.v[usize::from(reg)][l] = 0;
+                }
+                continue;
+            }
+            let at = base + index * stride + off;
+            if !at.is_multiple_of(4) {
+                return Err("an unaligned buffer atomic in the play");
+            }
+            let old = env.load(inst, at)?;
+            let arg = w.v[usize::from(reg)][l];
+            let new = match atomic {
+                AtomicOp::Add => old.wrapping_add(arg),
+                AtomicOp::Umax => old.max(arg),
+            };
+            env.store(inst, l, at, new)?;
+            if cache.glc {
+                w.v[usize::from(reg)][l] = old;
+            }
+        }
+        Ok(())
+    }
+
+    fn image(
+        &self,
+        w: &mut Wave,
+        env: &mut impl Env,
+        inst: &Inst,
+        store: bool,
+        sample: bool,
+    ) -> Result<(), Why> {
+        let Fields::Image {
+            data: Operand::Vector { reg, .. },
+            ref addr,
+            rsrc: Operand::Scalar { code, .. },
+            dmask,
+            a16: false,
+            d16: false,
+            tfe: false,
+            lwe: false,
+            ..
+        } = inst.fields
+        else {
+            return Err("an image access the play has no model of");
+        };
+        let d0 = w.s[usize::from(code)];
+        let d1 = w.s[usize::from(code) + 1];
+        let base = u64::from(d0) | u64::from(d1 & 0xFFFF) << 32;
+        let coords: Vec<usize> = match addr[..] {
+            [Operand::Vector { reg: a, dwords }] => (0..usize::from(dwords))
+                .map(|k| usize::from(a) + k)
+                .collect(),
+            _ => addr
+                .iter()
+                .map(|a| match *a {
+                    Operand::Vector { reg: a, dwords: 1 } => Ok(usize::from(a)),
+                    _ => Err("an image address the play has no model of"),
+                })
+                .collect::<Result<_, _>>()?,
+        };
+        if coords.len() < 2 {
+            return Err("an image address the play has no model of");
+        }
+        for l in lanes(w.exec()) {
+            let mut h = u64::from(sample);
+            for &c in &coords {
+                h = (h ^ u64::from(w.v[c][l])).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                h ^= h >> 30;
+            }
+            let texel = h & 0x3F_FFFF;
+            let at_base = base + texel * 16;
+            let mut dst_k = 0usize;
+            for ch in 0..4u64 {
+                if (dmask >> ch) & 1 == 0 {
+                    continue;
+                }
+                let at = at_base + 4 * ch;
+                let r = usize::from(reg) + dst_k;
+                if store {
+                    env.store(inst, l, at, w.v[r][l])?;
+                } else {
+                    w.v[r][l] = env.load(inst, at)?;
+                }
+                dst_k += 1;
             }
         }
         Ok(())
@@ -1602,7 +2041,7 @@ mod tests {
         let mut w = wave();
         w.s[usize::from(EXEC)] = 1;
         assert_eq!(
-            run(&mut w, "v_exp_f32 v1, v0", 0),
+            run(&mut w, "v_frexp_mant_f32 v1, v0", 0),
             Err("an instruction the proof by play has no model of")
         );
         assert!(matches!(Fields::Sopp { imm: 0 }, Fields::Sopp { .. }));

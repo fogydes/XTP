@@ -179,6 +179,7 @@ const SITE: Site = Site {
         user_sgpr: 0,
         offset: 0x20,
     },
+    plant: &[],
 };
 
 /// The proof by play's own tests, which play the family A program below.
@@ -446,12 +447,12 @@ fn rayquery_refuses_sites_the_proof_cannot_check() {
         ..SITE
     };
     assert_eq!(splice(p.clone(), &without_opaque).err(), flags);
-    // RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH.
-    let first_hit = Site {
-        flags: ray_flags::FORCE_OPAQUE | 0x04,
+    // An unmodelled ray flag (RAY_FLAG_SKIP_TRIANGLES).
+    let unmodelled = Site {
+        flags: ray_flags::FORCE_OPAQUE | 0x100,
         ..SITE
     };
-    assert_eq!(splice(p.clone(), &first_hit).err(), flags);
+    assert_eq!(splice(p.clone(), &unmodelled).err(), flags);
     let kept = Site {
         kept: &[Reg::V(1)],
         ..SITE
@@ -1606,6 +1607,7 @@ fn family_a_with(edit: impl Fn(String) -> String) -> (NativeProgram, Site) {
             user_sgpr: 0,
             offset: 0x20,
         },
+        plant: &[],
     };
     (native, site)
 }

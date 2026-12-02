@@ -40,5 +40,6 @@ pub(super) const SITES: (u64, &[Site]) = (
             user_sgpr: 5,
             offset: 0x20,
         },
+        plant: &[],
     }],
 );
