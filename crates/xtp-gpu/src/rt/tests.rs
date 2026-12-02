@@ -3106,3 +3106,273 @@ fn rt_blas_batch_prebuild_uses_decoded_console_formats() {
     rehydrate_list.run();
     assert_eq!(count, 2);
 }
+
+/// An indirect spliced trace with a group base receives the TLAS published
+/// at submission (recorded before the TLAS producer is submitted), reads a
+/// zero group base even when those root constants held non-zero values
+/// before `ExecuteIndirect`, preserves neighboring user-data constants,
+/// matches the GPU-written group count, and runs nothing when the GPU
+/// command count is 0.
+#[test]
+fn rt_indirect_trace_with_group_base_binds_tlas_at_submission_and_zeroes_base() {
+    let test = "rt_indirect_trace_with_group_base_binds_tlas_at_submission_and_zeroes_base";
+    let Some((gpu, rays)) = dxr(test) else {
+        return;
+    };
+    if !rays {
+        return;
+    }
+    let host = gpu.host();
+
+    // Build a TLAS in a producer list NOT yet submitted when the indirect
+    // trace is recorded.
+    let (vertices, indices) = (TitleBuffer::new(36), TitleBuffer::new(8));
+    vertices.set_words(|i| POSITIONS[i].to_bits());
+    indices.set_words(|i| [1 << 16, 2][i]);
+    let blas = TitleBuffer::new(1024);
+    let tlas = TitleBuffer::new(1024);
+    let instances = instances_of(&[blas.address()]);
+    let producer = TitleList::new();
+    let geometry = geometry(&vertices, &indices);
+    // SAFETY: title list and CPU descriptors are live for each call.
+    unsafe {
+        assert!(Builder.build(
+            producer.this(),
+            &Build {
+                DestAccelerationStructureData: blas.address(),
+                Inputs: blas_input(&geometry),
+                ..Default::default()
+            }
+        ));
+        assert!(Builder.build(producer.this(), &tlas_desc(tlas.address(), &instances)));
+    }
+    let slot = Descriptor::new(tlas.address());
+
+    // Build root signature: param 0 = 4 root constants at b0 (tag + 3-dword
+    // group base at offset 1), param 1 = TLAS root SRV at t240 space1,
+    // param 2 = output root UAV at u0.
+    let code = ray_program(&["GROUP_BASE"]);
+    let mut ranges = Vec::new();
+    let all = D3D12_SHADER_VISIBILITY_ALL;
+    let constants = D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0,
+                RegisterSpace: xtp_shader::emit::USER_DATA_SPACE,
+                Num32BitValues: 4,
+            },
+        },
+        ShaderVisibility: all,
+    };
+    let tlas_root = crate::pipeline::host::root_view(
+        D3D12_ROOT_PARAMETER_TYPE_SRV,
+        xtp_shader::emit::TLAS_REGISTER,
+        all,
+        &mut ranges,
+    );
+    let output_root = D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR1::default(),
+        },
+        ShaderVisibility: all,
+    };
+    let (root, _) = crate::pipeline::host::root_signature(
+        &host.device,
+        &[constants, tlas_root, output_root],
+        &[],
+        true,
+    )
+    .unwrap();
+    // SAFETY: root signature matches the compiled shader bytecode.
+    let pso: ID3D12PipelineState = unsafe {
+        host.device
+            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            })
+            .unwrap()
+    };
+
+    let list = TitleList::new();
+    let l = list.host();
+    // GPU writes [3, 1, 1] into args and [1] into active_count; CPU leaves 0.
+    let (written_args, args) = (TitleBuffer::new(16), TitleBuffer::new(16));
+    written_args.set_words(|i| [3, 1, 1, 0][i]);
+    args.shadow();
+    assert!(crate::shadow::copy(
+        l,
+        args.address(),
+        written_args.address(),
+        12
+    ));
+    let (written_one, one_count, zero_count) = (
+        TitleBuffer::new(4),
+        TitleBuffer::new(4),
+        TitleBuffer::new(4),
+    );
+    written_one.set_words(|_| 1);
+    one_count.shadow();
+    assert!(crate::shadow::copy(
+        l,
+        one_count.address(),
+        written_one.address(),
+        4
+    ));
+
+    // 4 groups * 32 bytes = 128 bytes: groups 0..3 written, group 3 stays 77.
+    let traced = TitleBuffer::new(128);
+    traced.set_words(|_| 77);
+    let uncounted = TitleBuffer::new(128);
+    uncounted.set_words(|_| 77);
+
+    const TAG: u32 = 0x5a5a_1234;
+    let seeded_constants = [TAG, 11, 22, 33];
+    for (count_at, out) in [
+        (one_count.address(), &traced),
+        (zero_count.address(), &uncounted),
+    ] {
+        // Prepare BEFORE binding PSO and root parameters.
+        let prepared = prepare_indirect_tlas_in(
+            l,
+            slot.handle(),
+            (args.address(), 12, 1),
+            Some(count_at),
+            1,
+            Some((0, 1)),
+            "rt_indirect_base_test",
+        )
+        .expect("indirect trace commands with group base");
+        let shadow = out.shadow();
+        shadow.refresh(l, out.address(), 128);
+        shadow.gpu_writes(l, out.address(), 128);
+        // SAFETY: root signature, PSO and buffers stay live through run().
+        unsafe {
+            crate::testgpu::bind_indexed_heaps(l);
+            l.keep(&root);
+            l.keep(&pso);
+            l.list.SetComputeRootSignature(&root);
+            l.list.SetPipelineState(&pso);
+            l.list
+                .SetComputeRoot32BitConstants(0, 4, seeded_constants.as_ptr().cast(), 0);
+            l.list
+                .SetComputeRootUnorderedAccessView(2, shadow.gpu(out.address()));
+        }
+        assert!(dispatch_indirect_tlas_in(
+            l,
+            &prepared,
+            &root,
+            1,
+            Some((0, 1))
+        ));
+        // SAFETY: open list; global UAV barrier separates the two traces.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    }
+
+    // Publish the TLAS only now, after the trace list was recorded.
+    producer.run();
+    list.run();
+
+    let expected_group = [1, 2.0f32.to_bits(), 0, 0, TAG, 0, 0, 0];
+    let words = traced.words();
+    for g in 0..3 {
+        assert_eq!(
+            &words[g * 8..(g + 1) * 8],
+            &expected_group,
+            "group {g} got TLAS hit, tag, and zero group base"
+        );
+    }
+    assert_eq!(
+        &words[24..32],
+        &[77; 8],
+        "group past GPU-written count did not run"
+    );
+    assert_eq!(
+        uncounted.words(),
+        vec![77; 32],
+        "command count of zero ran nothing"
+    );
+}
+
+/// Active indirect trace records over 65535 groups in a dimension are
+/// clamped to 65535 (never dropped) and counted in diagnostics; inactive
+/// records beyond the GPU count are not counted.
+#[test]
+fn rt_indirect_trace_clamps_groups_over_limit_and_counts_in_diagnostics() {
+    let test = "rt_indirect_trace_clamps_groups_over_limit_and_counts_in_diagnostics";
+    let Some((gpu, _rays)) = dxr(test) else {
+        return;
+    };
+    let host = gpu.host();
+    let world = World::new();
+    let slot = Descriptor::new(world.tlas.address());
+    let list = TitleList::new();
+    let l = list.host();
+
+    // Two records: active record 0 exceeds 65535 in X and Y; inactive record 1
+    // (past count = 1) also exceeds 65535 and must not be counted.
+    let args = TitleBuffer::new(32);
+    args.set_words(|i| [70_000, 65_536, 0, 0, 90_000, 1, 1, 0][i]);
+    let count = TitleBuffer::new(4);
+    count.set_words(|_| 1);
+
+    #[cfg(feature = "diagnostics")]
+    let before = dispatch::indirect_clamped();
+
+    let prepared = prepare_indirect_tlas_in(
+        l,
+        slot.handle(),
+        (args.address(), 16, 2),
+        Some(count.address()),
+        0,
+        Some((1, 0)),
+        "rt_indirect_clamp_test",
+    )
+    .expect("composed indirect trace commands");
+
+    // Read back the composed command header + record 0 (8 + 32 = 40 bytes).
+    let (readback, mapped) = host.shared_buffer(40).unwrap();
+    let indirect = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    // SAFETY: both buffers are retained through list.run().
+    unsafe {
+        l.keep(&readback);
+        l.list.ResourceBarrier(&[crate::host::transition(
+            prepared.commands_buffer(),
+            indirect,
+            source,
+        )]);
+        l.list
+            .CopyBufferRegion(&readback, 0, prepared.commands_buffer(), 0, 40);
+        l.list.ResourceBarrier(&[crate::host::transition(
+            prepared.commands_buffer(),
+            source,
+            indirect,
+        )]);
+    }
+    list.run();
+
+    // SAFETY: list.run() drained GPU completion; readback holds 10 u32 words.
+    let words = unsafe { std::slice::from_raw_parts(mapped.cast::<u32>(), 10) };
+    assert_eq!(words[0], 1, "active command count");
+    let tlas_gpu = u64::from(words[2]) | (u64::from(words[3]) << 32);
+    assert_ne!(tlas_gpu, 0, "TLAS GPU address resolved at submission");
+    assert_eq!(&words[4..7], &[0, 0, 0], "group base constants are zero");
+    assert_eq!(
+        &words[7..10],
+        &[65_535, 65_535, 0],
+        "groups over 65535 are clamped"
+    );
+
+    #[cfg(feature = "diagnostics")]
+    assert_eq!(
+        dispatch::indirect_clamped() - before,
+        1,
+        "only the one active clamped record was counted"
+    );
+}

@@ -252,6 +252,11 @@ pub(crate) enum Sample {
         groups: [u32; 3],
         hash: String,
     },
+    TraceClamped {
+        _buffer: ID3D12Resource,
+        data: usize,
+        hash: String,
+    },
 }
 
 #[cfg(feature = "diagnostics")]
@@ -303,6 +308,19 @@ impl Sample {
                 c.oversized += u64::from(groups.iter().any(|&n| n > LIMIT));
                 for (high, n) in c.max.iter_mut().zip(groups) {
                     *high = (*high).max(*n);
+                }
+                return;
+            }
+            Self::TraceClamped { data, hash, .. } => {
+                // SAFETY: the retained shared page holds this aligned word; the submission finished.
+                let clamped = unsafe { (*data as *const u32).read_volatile() };
+                if clamped != 0 {
+                    crate::rt::note_indirect_clamped(clamped);
+                    if !hash.is_empty() && measuring() {
+                        let c = counts.entry(hash.clone()).or_default();
+                        c.oversized += u64::from(clamped);
+                        c.clamped += u64::from(clamped);
+                    }
                 }
                 return;
             }
