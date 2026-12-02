@@ -3303,6 +3303,22 @@ mod tests {
                         }
                         parts.push(second as usize);
                     }
+                    // A look reads the heap's pages through the kernel
+                    // ([`host::read_into`]), and a page such a read brings in
+                    // fresh (never touched since the commit) is marked
+                    // written as the watch sees the zero page copied onto
+                    // it: the look would find the whole heap changed at the
+                    // next asking, whatever the title wrote there, since
+                    // [`Watched::since`] cannot tell a read's marking from a
+                    // write. (A heap placed at addresses an earlier test's
+                    // heap held leaves stamps behind, so the first look
+                    // reads every page.) Touched here, with the bits the
+                    // touching set consumed right after, the pages are
+                    // present and clean before anything is placed on them,
+                    // and the looks' reads mark nothing.
+                    (first as *mut u8).write_bytes(0, watched * page);
+                    // SAFETY: a plain kernel query over the test's own pages.
+                    let _ = crate::watch::writes(at, at + watched * page, true);
                     return TitlePages { at, parts };
                 }
             }
