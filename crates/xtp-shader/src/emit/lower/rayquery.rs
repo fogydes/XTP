@@ -175,6 +175,10 @@ pub(crate) struct Site {
     /// Where the guest structure's buffer descriptor is: the dispatch looks
     /// the host TLAS up from its address (section 8), one per descriptor.
     pub tlas: Source,
+    /// Synthetic buffer words planted for the proof by play so preamble
+    /// guards (such as viewport bounds) let the wave reach the walk. Both
+    /// the guest and spliced programs run on the same planted words.
+    pub plant: &'static [Plant],
 }
 
 /// A buffer descriptor in a user-data table: the user SGPR that holds the
@@ -183,6 +187,14 @@ pub(crate) struct Site {
 pub(crate) struct Source {
     pub user_sgpr: u8,
     pub offset: u16,
+}
+
+/// A word planted in one of the proof's synthetic buffers ([`Site::plant`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Plant {
+    pub buffer: Source,
+    pub offset: u32,
+    pub word: u32,
 }
 
 /// The sites [`SITES`] (`rayquery/sites/`) names for a program's code.
@@ -418,7 +430,7 @@ fn next_value(p: &Program) -> u32 {
     expect(dead_code, reason = "single-site helper used by rayquery_tests")
 )]
 pub(crate) fn splice(p: Program, site: &Site) -> Result<Program, Why> {
-    splice_inner(p, site, 0, &[])
+    splice_inner(p, site, 0, &[], false)
 }
 
 pub(crate) fn splice_all(
@@ -439,7 +451,7 @@ pub(crate) fn splice_all(
             .filter(|&(i, _)| !done[i])
             .map(|(_, s)| *s)
             .collect();
-        p = splice_inner(p, &sites[idx], tlas_indices[idx], &remaining)
+        p = splice_inner(p, &sites[idx], tlas_indices[idx], &remaining, true)
             .map_err(|why| (sites[idx].header, why))?;
     }
     Ok(p)
@@ -450,6 +462,7 @@ fn splice_inner(
     site: &Site,
     tlas_index: u8,
     remaining: &[Site],
+    proven_lds: bool,
 ) -> Result<Program, Why> {
     if tlas_index >= MAX_TLAS_REGISTERS {
         return Err("a ray-tracing shader with too many acceleration structures");
@@ -457,11 +470,7 @@ fn splice_inner(
     if p.wave64 {
         return Err("a ray-tracing walk in a wave64 program");
     }
-    if site.flags & ray_flags::FORCE_OPAQUE == 0
-        || site.flags & !ray_flags::MODELLED != 0
-        || (site.flags & ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH != 0
-            && site.results.iter().any(|r| r.1 == Kind::T))
-    {
+    if site.flags & ray_flags::FORCE_OPAQUE == 0 || site.flags & !ray_flags::MODELLED != 0 {
         return Err("a ray query with ray flags the proof has no model of");
     }
     // The play captures EXEC and the results where the walk is left: a
@@ -527,8 +536,21 @@ fn splice_inner(
     // What the walk does besides its registers must be what the query
     // leaves out: reads, and LDS the code outside all spliced walks never
     // reads (`ds_read*`, `LDS_DIRECT`, interpolation attrs, or LDS loads).
+    // When `proven_lds` is set (only via `proof::prove_all`), modelled LDS
+    // reads outside the walk are checked by play instead, while unmodelled
+    // LDS reads (`LDS_DIRECT`, interpolation attrs, buffer/flat LDS loads,
+    // GDS, or unmodelled DS ops) are still statically refused.
+    let modelled_ds_read = |name: &str| {
+        matches!(
+            name,
+            "ds_read_b32" | "ds_read_u16" | "ds_read2_b32" | "ds_wrxchg_rtn_b32"
+        )
+    };
     let lds_read = |i: &Inst| match &i.fields {
-        Fields::Ds { .. } => !i.name().starts_with("ds_write"),
+        Fields::Ds { gds, .. } => {
+            !i.name().starts_with("ds_write")
+                && !(proven_lds && !*gds && modelled_ds_read(i.name()))
+        }
         Fields::Buffer { lds, .. } | Fields::Flat { lds, .. } => *lds,
         Fields::Valu(v) => v
             .src
@@ -1389,6 +1411,10 @@ mod tests {
                 results.sort_unstable();
                 results.dedup();
                 assert_eq!(results.len(), site.results.len(), "{key:#x} site {i}");
+                for p in site.plant {
+                    assert!(p.offset < 0x400_0000, "{key:#x} site {i} plant offset");
+                    assert!(p.offset.is_multiple_of(4), "{key:#x} site {i} plant align");
+                }
             }
         }
     }
