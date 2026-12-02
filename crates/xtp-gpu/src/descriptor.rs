@@ -4037,7 +4037,9 @@ mod tests {
             SYNC_DONE.load(std::sync::atomic::Ordering::Acquire) > done,
             "the round finished"
         );
-        assert!(!round_pending(), "the ask was consumed");
+        // The worker's counts, not `round_pending`: another test's
+        // stand-down flag may be up while tests run in parallel.
+        assert!(!rounds_asked(), "the ask was consumed");
         assert!(
             !SYNC_FAILED.load(std::sync::atomic::Ordering::Acquire),
             "the round did not fail"
