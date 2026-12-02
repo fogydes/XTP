@@ -7030,6 +7030,10 @@ pub(crate) mod tests {
             eprintln!("{test}: skipped, the texture guards are off");
             return;
         }
+        // Guards are process-wide and `watch::tests::serial` resets them across
+        // the whole address space; hold it while this test relies on its view's
+        // guards staying armed.
+        let _serial = crate::watch::tests::serial();
         let host = gpu.host();
         const LEN: usize = 1 << 20;
         // A guarded block: xmem commits sections a block at a time.
@@ -7136,6 +7140,7 @@ pub(crate) mod tests {
         assert!(mip_is(host, texture, 0, 0x33), "mip 0 copied");
         drop(state);
         release(resource);
+        crate::watch::title_memory_remapped(view, LEN);
         unmap();
     }
 
