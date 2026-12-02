@@ -3097,6 +3097,43 @@ impl State {
         p: &HostPipeline,
         bindings: Vec<(u64, u32)>,
         roots: Option<Vec<(u32, ComputeRoot)>>,
+        records: (u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> Result<(), &'static str> {
+        let tlases = bindings.len();
+        let done =
+            self.execute_indirect_tlas_inner(list, p, bindings, roots, records, arguments, count);
+        #[cfg(feature = "diagnostics")]
+        {
+            // Once per program and outcome: which traces run this way.
+            static SEEN: std::sync::Mutex<Vec<(String, &'static str)>> =
+                std::sync::Mutex::new(Vec::new());
+            let hash = p.stages.first().map_or("", |s| s.shader.hash.as_str());
+            let outcome = done.err().unwrap_or("ran");
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.iter().any(|(h, o)| h == hash && *o == outcome) {
+                seen.push((hash.to_owned(), outcome));
+                tracing::info!(
+                    hash,
+                    tlases,
+                    outcome,
+                    "indirect trace with its TLAS at submission"
+                );
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = tlases;
+        done
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_indirect_tlas_inner(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        bindings: Vec<(u64, u32)>,
+        roots: Option<Vec<(u32, ComputeRoot)>>,
         (stride, max): (u32, u32),
         arguments: u64,
         count: Option<u64>,
@@ -3122,7 +3159,7 @@ impl State {
         )
         .inspect_err(|why| {
             once!(
-                "indirect trace refused: {why} (max {max}, stride {stride}, count {count:#x?},                  arguments {arguments:#x})"
+                "indirect trace refused: {why} (max {max}, stride {stride}, count {count:#x?}, arguments {arguments:#x})"
             )
         })?;
         // The compose pass replaced the compute root signature and PSO.
