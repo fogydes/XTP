@@ -27,9 +27,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, OnceLock, RwLock};
 
-/// The switch, read per frame: `1` on, `ab` alternates (off by default).
+/// The switch, read per frame: `0` off, `ab` alternates (on by default).
 static ON: LazyLock<xtp_core::ab::Switch<bool>> =
-    LazyLock::new(|| xtp_core::ab::switch("XTP_WC_NO_BACK", false));
+    LazyLock::new(|| xtp_core::ab::switch("XTP_WC_NO_BACK", true));
 
 /// The smallest copy left, by default: VIctory's shipped 1 MiB.
 const MIN_BYTES: u64 = 1 << 20;
