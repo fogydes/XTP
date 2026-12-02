@@ -4027,23 +4027,28 @@ mod tests {
     /// makes the round pending without the condvar's lock, the worker's
     /// finish publishes its failed flag before its count, a finished round
     /// is waited for without a wait on the condvar (the wait's fast path),
-    /// and a good round leaves no failure and no pending ask.
+    /// and a good round leaves no failure and consumes its ask. Other
+    /// tests ask rounds in parallel, so the test reads its own ask's count
+    /// and the failed flag `finish` reads at it, not the global counts
+    /// later.
     #[cfg(windows)]
     #[test]
     fn a_round_is_asked_waited_and_cleared_without_the_rounds_lock() {
         let done = SYNC_DONE.load(std::sync::atomic::Ordering::Acquire);
-        begin_sync_heaps_inner().finish();
+        let synced = begin_sync_heaps_inner();
+        let mine = synced.0;
+        // Asserts the round did not fail.
+        synced.finish();
         assert!(
             SYNC_DONE.load(std::sync::atomic::Ordering::Acquire) > done,
             "the round finished"
         );
-        // The worker's counts, not `round_pending`: another test's
-        // stand-down flag may be up while tests run in parallel.
-        assert!(!rounds_asked(), "the ask was consumed");
-        assert!(
-            !SYNC_FAILED.load(std::sync::atomic::Ordering::Acquire),
-            "the round did not fail"
-        );
+        if let Some(mine) = mine {
+            assert!(
+                SYNC_DONE.load(std::sync::atomic::Ordering::Acquire) >= mine,
+                "the ask was consumed"
+            );
+        }
     }
 
     /// A copied slot a draw already made from its record (a draw's mirror
